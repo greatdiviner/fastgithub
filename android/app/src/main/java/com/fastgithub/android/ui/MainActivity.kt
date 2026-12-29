@@ -40,6 +40,9 @@ class MainActivity : AppCompatActivity() {
     /** 程序自己滚动时置 true，避免被 onScrollChange 误判成"用户滑走了"。 */
     private var programmaticScroll = false
 
+    /** 上次渲染出的日志文本；内容没变就不重绘，避免回前台时无谓地重建 TextView。 */
+    private var lastLogText: String? = null
+
     private val vpnPermission = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -70,9 +73,19 @@ class MainActivity : AppCompatActivity() {
         askNotificationPermission()
     }
 
+    override fun onStart() {
+        super.onStart()
+        // 从后台回到前台先复位"粘底跟随"：后台期间视图可能被系统重建、
+        // 也可能因为一次非用户滚动（布局把 scrollY 夹回 0）被误判成"用户滑走了"。
+        logFollow.reset()
+    }
+
     override fun onResume() {
         super.onResume()
         showWarnings()
+        // 再强制一次到底。onStart 的复位早于日志流重发（setText），而 setText
+        // 会让 ScrollView 的滚动位置回到顶部，所以必须在这一帧之后再补一次。
+        scrollLogToBottom()
     }
 
     // ---------------------------------------------------------------- 交互
@@ -167,21 +180,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderLogs(lines: List<String>) {
-        b.tvLog.text = lines.joinToString("\n")
+        val text = lines.joinToString("\n")
+        // 回前台时 repeatOnLifecycle 会重新收集 StateFlow，立刻重发同一份快照；
+        // 内容没变就不要再 setText —— 那次重绘正是"滚动条跳回顶部"的来源之一。
+        if (text == lastLogText) return
+        lastLogText = text
+        b.tvLog.text = text
         if (logFollow.following) scrollLogToBottom()
     }
 
     /**
      * 滚到最新一行。必须 post：setText 之后控件还没重新测量，
-     * 此时 fullScroll 用的是旧内容高度，会停在倒数第二屏。
+     * 此时 fullScroll 用的是旧内容高度，会停在倒数第二屏（或干脆停在顶部）。
      */
     private fun scrollLogToBottom() {
         val sv = b.scrollLog
+        sv.post { forceScrollToBottom(attempt = 0) }
+    }
+
+    /**
+     * 反复补滚直到真的到底。
+     *
+     * 为什么要重试：回前台时 View 会重新走测量/布局，这一帧里文本高度可能还是旧值，
+     * 第一次 fullScroll 会算错而不生效；等下一帧内容高度更新后补一次即可。
+     * 每帧检查 canScrollVertically(1)，最多补 4 帧，异常情况下也不会自己转圈。
+     */
+    private fun forceScrollToBottom(attempt: Int) {
+        if (isFinishing || isDestroyed) return
+        val sv = b.scrollLog
+        programmaticScroll = true
+        sv.fullScroll(View.FOCUS_DOWN)
         sv.post {
-            programmaticScroll = true
-            sv.fullScroll(View.FOCUS_DOWN)
-            // 等这一帧的滚动回调派发完再解除屏蔽
-            sv.post { programmaticScroll = false }
+            if (isFinishing || isDestroyed) return@post
+            if (sv.canScrollVertically(1) && attempt < 3) {
+                forceScrollToBottom(attempt + 1)
+            } else {
+                programmaticScroll = false
+            }
         }
     }
 
