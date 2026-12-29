@@ -37,6 +37,17 @@ class MainActivity : AppCompatActivity() {
     /** 日志跟随状态机（默认跟随最新，用户滑走后暂停）。 */
     private val logFollow = LogFollow()
 
+    /**
+     * 静置回底的计时器：每秒问一次状态机"该不该回底"。
+     * 只在未跟随时才可能触发，跟随状态下等于空转（一次布尔比较）。
+     */
+    private val idleBackTicker = object : Runnable {
+        override fun run() {
+            if (logFollow.autoRestick()) scrollLogToBottom()
+            b.scrollLog.postDelayed(this, 1000L)
+        }
+    }
+
     /** 程序自己滚动时置 true，避免被 onScrollChange 误判成"用户滑走了"。 */
     private var programmaticScroll = false
 
@@ -80,9 +91,15 @@ class MainActivity : AppCompatActivity() {
         logFollow.reset()
     }
 
+    override fun onPause() {
+        super.onPause()
+        b.scrollLog.removeCallbacks(idleBackTicker)
+    }
+
     override fun onResume() {
         super.onResume()
         showWarnings()
+        b.scrollLog.postDelayed(idleBackTicker, 1000L)
         // 再强制一次到底。onStart 的复位早于日志流重发（setText），而 setText
         // 会让 ScrollView 的滚动位置回到顶部，所以必须在这一帧之后再补一次。
         scrollLogToBottom()
@@ -115,6 +132,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             AppState.log("手动刷新：清空缓存并重新测速")
+            accel.noteDemand()
             lifecycleScope.launch {
                 accel.onNetworkChanged()
                 runCatching { accel.refreshWarm() }
@@ -162,6 +180,13 @@ class MainActivity : AppCompatActivity() {
      * 若不区分来源，一次自动滚动就会把自己判成"用户滑走了"，跟随随即失效。
      */
     private fun wireLogScroll() {
+        // 手指按住滚动条不动时不会有 scroll 事件，静止计时必须靠触摸回调来续期，
+        // 否则"按着不放"也会被当成"人走了"。返回 false 表示不拦截，交给 ScrollView 自己处理。
+        b.scrollLog.setOnTouchListener { _, _ ->
+            logFollow.onUserInput()
+            false
+        }
+
         b.scrollLog.setOnScrollChangeListener { v, _, _, _, _ ->
             if (programmaticScroll) {
                 logFollow.onProgrammaticScroll()
