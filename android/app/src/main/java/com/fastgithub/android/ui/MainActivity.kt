@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.view.View
+import android.widget.ScrollView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -20,6 +21,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.fastgithub.android.R
 import com.fastgithub.android.core.AppState
+import com.fastgithub.android.core.LogFollow
 import com.fastgithub.android.databinding.ActivityMainBinding
 import com.fastgithub.android.vpn.GithubVpnService
 import kotlinx.coroutines.flow.collect
@@ -31,6 +33,12 @@ class MainActivity : AppCompatActivity() {
 
     /** 程序化修改开关状态时置 true，避免触发用户事件逻辑。 */
     private var suppressSwitchEvent = false
+
+    /** 日志跟随状态机（默认跟随最新，用户滑走后暂停）。 */
+    private val logFollow = LogFollow()
+
+    /** 程序自己滚动时置 true，避免被 onScrollChange 误判成"用户滑走了"。 */
+    private var programmaticScroll = false
 
     private val vpnPermission = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -56,6 +64,7 @@ class MainActivity : AppCompatActivity() {
 
         wireSwitch()
         wireButtons()
+        wireLogScroll()
         observeState()
         showWarnings()
         askNotificationPermission()
@@ -125,11 +134,54 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 launch {
-                    AppState.logs.collect { lines ->
-                        b.tvLog.text = lines.joinToString("\n")
-                    }
+                    AppState.logs.collect { lines -> renderLogs(lines) }
                 }
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- 日志滚动
+
+    /**
+     * 只有"用户自己滚动"才改变粘底状态。
+     *
+     * 不能只看 onScrollChange：内容变长、程序主动滚到底都会触发它，
+     * 若不区分来源，一次自动滚动就会把自己判成"用户滑走了"，跟随随即失效。
+     */
+    private fun wireLogScroll() {
+        b.scrollLog.setOnScrollChangeListener { v, _, _, _, _ ->
+            if (programmaticScroll) {
+                logFollow.onProgrammaticScroll()
+                return@setOnScrollChangeListener
+            }
+            val sv = v as ScrollView
+            logFollow.onUserScrolled(hasNewerBelow = sv.canScrollVertically(1))
+        }
+
+        // 内容高度真正变化的那一刻才是"可以正确滚到底"的时机。
+        // 只靠 setText 之后 post 一次 fullScroll 是不稳的：那时新文本还没测量，
+        // fullScroll 会按旧高度计算，结果停在倒数第二屏。
+        b.tvLog.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+            if (bottom != oldBottom && logFollow.following) scrollLogToBottom()
+        }
+    }
+
+    private fun renderLogs(lines: List<String>) {
+        b.tvLog.text = lines.joinToString("\n")
+        if (logFollow.following) scrollLogToBottom()
+    }
+
+    /**
+     * 滚到最新一行。必须 post：setText 之后控件还没重新测量，
+     * 此时 fullScroll 用的是旧内容高度，会停在倒数第二屏。
+     */
+    private fun scrollLogToBottom() {
+        val sv = b.scrollLog
+        sv.post {
+            programmaticScroll = true
+            sv.fullScroll(View.FOCUS_DOWN)
+            // 等这一帧的滚动回调派发完再解除屏蔽
+            sv.post { programmaticScroll = false }
         }
     }
 
