@@ -14,7 +14,7 @@
     <!-- app.ico 是二进制、不入库，由 tools/make_icon.py 在构建前生成 -->
     <ApplicationIcon Condition="Exists('app.ico')">app.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <Product>GitHub 加速</Product>
     <AssemblyTitle>GitHub 加速（Windows）</AssemblyTitle>
     <Company>FastGithub</Company>
