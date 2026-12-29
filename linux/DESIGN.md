@@ -35,7 +35,9 @@ DNS 解析域名 → TCP 连到某个 IP:443 → TLS 握手(SNI=域名, 校验�
                                                                 │
                                         DoH ∥ 候选池 ∥ 旧缓存 → 过滤拉黑 → 并发探测(≤12)
                                                                 │
-                                                    按 tcp+tls 耗时排序 → 写缓存(60s)
+                              对握手最快的 4 个再跑一轮 32KB 定量测速（独立 2.5s 预算）
+                                                                │
+                                    按 坐实 → 实测吞吐 → 握手 排序 → 写缓存(60s)
 ```
 
 预热循环（60 秒）：`/meta 同步（6h 节流）→ 6 个热点域名强制重测`。
@@ -67,14 +69,18 @@ DNS 解析域名 → TCP 连到某个 IP:443 → TLS 握手(SNI=域名, 校验�
 | 候选来源 | DoH 多源 ∥ 候选池 ∥ `/meta` ∥ 旧缓存 | DoH 给候选，探测验真伪 |
 | 候选上限 | 24 | 超出则探测预算被摊薄 |
 | 并发探测 | 12 | 最坏 24×(2s+2.5s) 压到约 10s |
-| 探测三段 | TCP(2s) → TLS(2.5s, SNI=host) → 族级 HTTP | 只测 TCP 会选中"能连但不提供 GitHub 服务"的 IP |
+| 探测四段 | TCP(2s) → TLS(2.5s, SNI=host) → 族级 HTTP 状态行 → 响应体内容指纹 | 只测 TCP 会选中"能连但不提供 GitHub 服务"的 IP；只看状态行会被假边缘骗过 |
+| 定量测速 | 仅对握手最快的 4 个，再读 32KB，`bytes×8/ms` → kbps | 2KB 跨不过 TCP 慢启动；12 个并发一起测只是在抢带宽 |
+| 测速预算 | 独立 2.5s，不跟 DNS 应答预算 | 900ms 连握手都紧张，超预算先按握手顺序应答，预热周期随后修正 |
 | 证书校验 | **完整**（不跳过主机名） | Go 的 `tls.Config.ServerName=host` 与连接地址无关，比 .NET 版更严谨 |
-| score | tcpMs + tlsMs | 越小越好 |
+| 排序 | Verified 优先 → RateKbps 降序 → ScoreMs 升序 | 实测：握手全在 37–38ms 时吞吐差 145 倍（16480 vs 113 kbps） |
 | 缓存 TTL | 60s（全失败退回 DoH 结果时 30s） | 与应答 TTL 对齐 |
 | 假边缘拉黑 | 15 min | 换网后全清 |
 | DNS 预算 | 900ms | 远小于客户端 5s 重试 |
 
-族级 HTTP 校验：WEB `GET /`(200-399,429)、API `GET /meta`(200,429)、CODELOAD `HEAD .../zip`(200,429)、UPLOADS `POST /`(排除 301/5xx)；RAW/ASSETS/PAGES 只验 TLS。读不到状态行视为降级通过，不否决。
+族级 HTTP 校验：WEB `GET /` + `Range: bytes=0-2047`（指纹 `<!DOCTYPE`/`<html`）、API `GET /rate_limit`（指纹 `"resources"`，该端点不计入速率配额）、CODELOAD `HEAD .../zip`、UPLOADS `POST /`；RAW/ASSETS/PAGES 只验 TLS。读不到状态行视为降级通过，不否决。
+
+测速轮失败（`ProbeRate` 返回 nil）**不**拉黑该 IP：握手是通的，只是这轮没测出速率；已坐实（Verified）的结果也不会被未坐实的测速轮覆盖。
 
 ## 6. 硬约束
 
