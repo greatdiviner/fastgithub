@@ -174,7 +174,15 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 
 	if len(chosen) > 0 {
 		a.store(host, chosen, ttl)
-		a.log.Infof("%s → %s  [%d/%d 可用]", host, joinIPs(chosen, 3), len(results), len(usable))
+		// 排序仍以 tcp+tls 为准：内容校验是"坐实可用",不是"更快"。
+		// 但要把坐实数量打进日志，否则用户看到 5 个 IP 也不知道哪个真下载过首页。
+		confirmed := 0
+		for _, r := range results {
+			if r.Verified {
+				confirmed++
+			}
+		}
+		a.log.Infof("%s → %s  [%d/%d 可用，内容确认 %d]", host, joinIPs(chosen, 3), len(results), len(usable), confirmed)
 	} else {
 		a.log.Warnf("%s 无可用候选（DoH 与种子池均失败）", host)
 	}
