@@ -32,9 +32,9 @@ FastGithub.Core      net8.0          纯跨平台逻辑（可在 Linux 上跑真
  ├─ Dns/DnsCodec.cs    DNS 报文编解码（查询解析 / A 应答构造 / DoH 应答提取）
  ├─ Dns/DohClient.cs   DoH 候选收集（阿里/腾讯/360 三端点并发+合并去重）
  ├─ Probe/IpPool.cs    候选池（内置种子 + 官方网段 + DoH 结果，按族分桶）
- ├─ Probe/Prober.cs    TCP / TLS / HTTP 三段式探测
+ ├─ Probe/Prober.cs    TCP / TLS / HTTP / 响应体指纹 四段探测，支持定量测速
  ├─ Probe/GithubMeta.cs 同步 https://api.github.com/meta 的官方网段（6h 节流）
- ├─ Accelerator.cs     选路：缓存 / 单飞 / 并发闸门 / 失败拉黑
+ ├─ Accelerator.cs     选路：缓存 / 单飞 / 并发闸门 / 定量测速 / 失败拉黑
  ├─ DnsPacketServer.cs 极简 UDP DNS 服务器（收包不阻塞）
  └─ DnsGateway.cs      查询分发（GitHub 走加速，其余原样转发）
 
@@ -95,7 +95,7 @@ FastGithub.SelfTest  net8.0          构建机上的端到端自测（跑真实�
 
 ### 5.1 收
 
-`DnsPacketServer` 用 `UdpClient` 绑回环，收包循环只做"收 + 丢给线程池"，绝不 `await` 处理逻辑——否则一次冷启动（要跑 8 个 IP 的三段探测，几百毫秒）会把整机 DNS 一起拖住。并发处理上限 24，超出排队。
+`DnsPacketServer` 用 `UdpClient` 绑回环，收包循环只做"收 + 丢给线程池"，绝不 `await` 处理逻辑——否则一次冷启动（要跑 8 个 IP 的四段探测加一轮定量测速，几百毫秒）会把整机 DNS 一起拖住。并发处理上限 24，超出排队。
 
 ### 5.2 分发（`DnsGateway`）
 
@@ -112,16 +112,17 @@ FastGithub.SelfTest  net8.0          构建机上的端到端自测（跑真实�
 ## 6. 选路算法（`Accelerator`）
 
 1. **候选**：DoH 结果（三端点并发，合并去重）→ 该族的 IP 池 → 该域名上次的结果，去重后按"未拉黑"过滤，上限 24 个。
-2. **并发探测**：全局并发闸门 12；每个 IP 做 TCP 连接 → TLS 握手（SNI 用域名，证书链必须验通，允许 `RemoteCertificateNameMismatch`，因为我们在验证的是"这个 IP 能不能当 GitHub 用"）→ HTTP 校验（按族规则）。
+2. **并发探测**：全局并发闸门 12；每个 IP 做 TCP 连接 → TLS 握手（SNI 用域名，证书链必须验通，允许 `RemoteCertificateNameMismatch`，因为我们在验证的是"这个 IP 能不能当 GitHub 用"）→ HTTP 状态行 → **响应体内容指纹**：真读前 2KB，只有指纹命中才算 `Verified`。
 3. **各族校验规则**：
-   - Web：`GET /`，接受 200–399 与 429
-   - Api：`GET /meta`，接受 200/429
-   - Codeload：`HEAD /octocat/Hello-World/zip/refs/heads/master`，仅 200/429
-   - Raw / Assets / Pages：只验 TLS（资源路径需要真实文件，打不中会误杀）
-4. **排序**：`ScoreMs = TcpMs + TlsMs`，取最优 2 个应答。
-5. **失败拉黑**：`host|ip` 15 分钟，避免每次都去撞同一个假边缘。
-6. **缓存**：成功 60s；全灭 30s。每域名单飞（同一域名并发查询只会触发一次探测）。
-7. **预热**：运行期间每 60s 强制刷新 6 个热点域名，用户主动访问时基本都在缓存命中路径上（实测冷启 869ms → 命中 2ms）。
+   - Web：`GET /` + `Range: bytes=0-2047`，指纹 `<!DOCTYPE` / `<html`
+   - Api：`GET /rate_limit`，指纹 `"resources"`——官方明示该端点不计入速率配额，是唯一能反复打的免费端点（原先打 `/meta`，未认证配额 60 次/小时，几分钟就被 403 干净）
+   - Codeload / Uploads：只认状态行（HEAD 拿不到 body，上传路径本来就会被 4xx 顶回）
+   - Raw / Assets / Pages：只验 TLS（任意路径都可能 404，做内容校验会成片误杀）
+4. **定量测速**：只对**握手最快的 4 个**再做一轮 `32KB` 下载，用 `字节数 × 8 / 耗时(ms)` 得到实测 kbps。三条理由：2KB 跨不过 TCP 慢启动（初始拥塞窗口约 14KB），读出来的只是 RTT 的代理；12 个并发一起下载只是在抢同一段带宽，测出来是"分配后的份额"而不是各自的容量；再大就变成替用户预下载。
+5. **排序**：`Verified` 优先 → `RateKbps` 降序 → `ScoreMs` 升序，取前 2 个应答。实测依据：同一时刻 5 个边缘的握手全在 37–38ms（完全无法区分），而 32KB 实测吞吐是 16480 kbps 对 113 kbps——差 145 倍，只看握手等于随机选。
+6. **失败拉黑**：`host|ip` 15 分钟，避免每次都去撞同一个假边缘。测速轮失败（返回 null）**不**拉黑：它握手是通的，只是这一轮没测出速率。
+7. **缓存**：成功 60s；全灭 30s。每域名单飞（同一域名并发查询只会触发一次探测）。
+8. **预热**：运行期间每 60s 强制刷新 6 个热点域名，用户主动访问时基本都在缓存命中路径上（实测冷启 869ms → 命中 2ms）。测速轮用独立 2.5s 预算，不跟 DNS 应答预算一起被取消：900ms 连握手都紧张，超预算时先按握手顺序应答，预热周期随后把顺序修正。
 
 ## 7. 构建机上的验证（为什么敢交付）
 
@@ -136,7 +137,7 @@ PASS  DNS 编解码：畸形报文必须抛 DnsFormatException 而不是越界
 PASS  域名族匹配：精确 / 后缀 / 非 GitHub 域名
 PASS  候选池：内置种子可用，且过滤私有地址
 PASS  DoH：github.com 能解析出至少 1 个 A 记录            （643 ms）
-PASS  三段式探测：对 DoH 结果中最靠前的 IP 完成 TCP+TLS+HTTP（tcp=5ms tls=10ms http=200）
+PASS  四段式探测：对 DoH 结果中最靠前的 IP 完成 TCP+TLS+HTTP 并核对内容指纹（tcp=5ms tls=10ms code=200 Verified）
 PASS  假边缘识别：把 example.com 的 IP 冒充 github.com → 已否决
 PASS  端到端：DnsGateway + 本地 DNS 服务器 → 选路 → 应答真实 A 记录
       github.com → 20.205.243.166,20.6.7.17  用时 869 ms；第二次（缓存）2 ms
@@ -161,3 +162,4 @@ PASS  端到端：非 GitHub 域名走 handler 的 null 分支
 3. 不处理 CNAME 链：DoH 上游通常已展平，A 记录直接给出。
 4. 单进程单实例；不支持作为 Windows 服务常驻（服务里没有交互界面，且改 DNS 的时机应与用户意图绑定）。
 5. 未做代码签名，首次运行需过 SmartScreen。
+6. 定量测速每轮会多消耗约 4×32KB（仅预热周期，不影响应答延迟）。
