@@ -23,6 +23,9 @@ type Result struct {
 	// Verified 表示内容指纹真的命中了：不光状态行对，还真读到了该族应有的内容。
 	// false 不代表不可用（可能只是 body 没读全），只代表"没坐实"。
 	Verified bool
+	// RateKbps 是实测下载速率（kbps），0 表示只做了握手 + 2KB 校验、没测。
+	// 单位换算：bytes*8 / ms 就是 kbps（1 bit/ms = 1 kbps）。
+	RateKbps int
 }
 
 // 探测超时。与 Windows / Android 版保持相同量级：
@@ -36,6 +39,9 @@ const (
 	// 读不到就降级（Verified=false），绝不因为它拖垮整次探测。
 	bodyCap    = 2048
 	bodyReadMs = 400 * time.Millisecond
+
+	// 定量测速时 body 的预算：32KB 在 1Mbps 上也要 260ms，400ms 会误判成慢。
+	rateBodyTimeout = 1200 * time.Millisecond
 )
 
 // 请求头与 Windows / Android 版逐字一致：必须是完整的桌面 Chrome 头。
@@ -58,6 +64,18 @@ func NewProber() *Prober { return &Prober{} }
 
 // Probe 返回 nil 表示该 IP 不可用（任何一种失败都淘汰）。
 func (p *Prober) Probe(ctx context.Context, host string, ip net.IP, fam Family) *Result {
+	return p.probeWith(ctx, host, ip, fam, 0)
+}
+
+// ProbeRate 做一次定量下载测速：读最多 rateBytes 字节，用实测吞吐算 RateKbps。
+//
+// 为什么要单独一轮：2KB 跨不过 TCP 慢启动，读出来的"速率"只是 RTT 的代理，
+// 不能当带宽用；真要区分"谁下载快"，必须多读一些。
+func (p *Prober) ProbeRate(ctx context.Context, host string, ip net.IP, fam Family, rateBytes int) *Result {
+	return p.probeWith(ctx, host, ip, fam, rateBytes)
+}
+
+func (p *Prober) probeWith(ctx context.Context, host string, ip net.IP, fam Family, rateBytes int) *Result {
 	addr := net.JoinHostPort(ip.String(), "443")
 
 	// 第一段：TCP
@@ -95,7 +113,16 @@ func (p *Prober) Probe(ctx context.Context, host string, ip net.IP, fam Family) 
 	// 第三段：族级 HTTP 校验（RAW / ASSETS / PAGES 跳过）
 	rule, ok := Rules[fam]
 	if ok && !rule.SkipHTTP() {
-		code, body, err := httpCheck(tlsConn, host, rule)
+		capBytes := bodyCap
+		readMs := bodyReadMs
+		if rateBytes > 0 {
+			capBytes = rateBytes
+			readMs = rateBodyTimeout
+		}
+		code, body, n, ms, err := httpCheck(tlsConn, host, rule, capBytes, readMs)
+		if n > 0 && ms > 0 {
+			res.RateKbps = int(int64(n) * 8 / ms)
+		}
 		if err != nil {
 			// 读不到状态行 = 对端不按 HTTP 应答。降级通过，不否决：
 			// 否则会把"正常但慢"的边缘全部误杀，整族候选被清空。
@@ -122,7 +149,7 @@ func (p *Prober) Probe(ctx context.Context, host string, ip net.IP, fam Family) 
 // 为什么不能只读状态行：200 只说明"对面愿意按 HTTP 应答"。假边缘、半死的 CDN 节点、
 // 被中间设备劫持的连接都能先给一个漂亮的状态行再断流。真读一段内容来核对，
 // 才是"这个 IP 现在确实能替我下载东西"。
-func httpCheck(c *tls.Conn, host string, rule Rule) (int, []byte, error) {
+func httpCheck(c *tls.Conn, host string, rule Rule, capBytes int, readMs time.Duration) (int, []byte, int, int64, error) {
 	c.SetDeadline(time.Now().Add(httpTimeout))
 
 	path := rule.Path
@@ -157,61 +184,81 @@ func httpCheck(c *tls.Conn, host string, rule Rule) (int, []byte, error) {
 	sb.WriteString(rule.Body)
 
 	if _, err := io.WriteString(c, sb.String()); err != nil {
-		return 0, nil, err
+		return 0, nil, 0, 0, err
 	}
 
 	// 用带缓冲的 reader：状态行之后还要继续读响应头和 body，从裸 conn 读会丢缓冲里的字节。
 	br := bufio.NewReaderSize(c, 4096)
 	line, err := br.ReadString('\n')
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, 0, err
 	}
 	if len(line) > 1024 {
-		return 0, nil, fmt.Errorf("status line too long: %d", len(line))
+		return 0, nil, 0, 0, fmt.Errorf("status line too long: %d", len(line))
 	}
 	parts := strings.Fields(strings.TrimRight(line, "\r\n"))
 	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
-		return 0, nil, fmt.Errorf("bad status line: %q", line)
+		return 0, nil, 0, 0, fmt.Errorf("bad status line: %q", line)
 	}
 	code, err := strconv.Atoi(parts[1])
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, 0, 0, err
 	}
 
 	// 不需要内容、或状态已经明确不对：到此为止，不浪费带宽。
 	if len(rule.Needles) == 0 || rule.Classify(code) != VerdictAccept {
-		return code, nil, nil
+		return code, nil, 0, 0, nil
 	}
 
 	// 跳过响应头（找到空行）
 	for i := 0; i < 256; i++ {
 		h, err := br.ReadString('\n')
 		if err != nil {
-			return code, nil, nil
+			return code, nil, 0, 0, nil
 		}
 		if strings.TrimRight(h, "\r\n") == "" {
 			break
 		}
 	}
 
-	// 只读前 bodyCap 字节，读满即放手（服务端忽略 Range 时也不会拖全量）
-	c.SetReadDeadline(time.Now().Add(bodyReadMs))
+	// 读满 capBytes 字节或 readMs 用完就放手（服务端忽略 Range 时也不会拖全量）。
+	// 同时统计"字节数 / 耗时"，这就是这一轮的实测吞吐。
+	c.SetReadDeadline(time.Now().Add(readMs))
+	start := time.Now()
 	buf := make([]byte, 512)
-	acc := make([]byte, 0, bodyCap)
-	for len(acc) < bodyCap {
-		want := bodyCap - len(acc)
+	head := make([]byte, 0, min(capBytes, bodyCap))
+	total := 0
+	for total < capBytes {
+		want := capBytes - total
 		if want > len(buf) {
 			want = len(buf)
 		}
 		n, err := br.Read(buf[:want])
 		if n > 0 {
-			acc = append(acc, buf[:n]...)
+			total += n
+			if len(head) < bodyCap {
+				head = append(head, buf[:n]...)
+				if len(head) > bodyCap {
+					head = head[:bodyCap]
+				}
+			}
 		}
 		if err != nil {
 			break
 		}
 	}
-	return code, acc, nil
+	ms := time.Since(start).Milliseconds()
+	if ms <= 0 {
+		ms = 1
+	}
+	return code, head, total, ms, nil
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // containsAny 做大小写不敏感的子串匹配（chunked 传输下内容前会夹 chunk 长度行，用包含判断即可）。
