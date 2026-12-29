@@ -31,6 +31,14 @@ object AppState {
         _running.value = v
     }
 
+    /** 清空日志缓冲（界面上的"清空"入口与测试共用）。 */
+    fun clearLogs() {
+        synchronized(buffer) {
+            buffer.clear()
+            _logs.value = emptyList()
+        }
+    }
+
     fun log(msg: String) {
         Log.i(TAG, msg)
         val line = "${fmt.format(Date())}  $msg"
