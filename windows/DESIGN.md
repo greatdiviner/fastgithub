@@ -1,0 +1,163 @@
+# 设计说明（Windows 版）
+
+## 1. 目标与边界
+
+目标：让 Windows 上的 GitHub 网页访问、`clone`、Release 下载变快且稳定。
+
+明确不做（都是**有意为之**，不是没做完）：
+
+| 不做 | 为什么 |
+| --- | --- |
+| TLS 中间人 / 自签 CA | MITM 需要用户把一张自签证书装进"受信任的根证书颁发机构"，等于把全机 TLS 流量交给本程序解密；加速场景不需要改内容，收益为零、风险极大。 |
+| WinDivert / TUN / 驱动 | 需要驱动签名与内核权限，且会拦走全机流量。本方案只动 DNS，系统其余部分照常。 |
+| 反向代理 + 本地 SNI 劫持 | 与 MITM 同源的问题：要接管 `443` 并伪造证书。 |
+| 改 hosts 文件 | 静态绑定无法随网络变化自适应，且 IPv6/多域名维护成本高；DNS 接管天然支持动态选路。 |
+
+## 2. 为什么"只改 DNS"就够
+
+HTTPS 客户端（浏览器、git）校验的是**证书里的域名**与**SNI/期望主机名**是否一致，不关心对端 IP。因此只要：
+
+1. 域名解析到某个 IP；
+2. 该 IP 上确实有 GitHub 的证书、且 TCP+TLS 能通；
+
+连接就成立。而 DNS 污染的典型表现正是"解析到一个连不通或握手失败/返回错误页的 IP"。所以把域名解析换到"实测可用的 IP"就能解决问题，无需解密任何流量。
+
+对应的能力边界也要说清楚：**如果某 IP 能握手但带宽被限**，DNS 层无能为力。这类问题只能靠代理转发，超出本方案范围。
+
+## 3. 分层结构
+
+```
+FastGithub.Core      net8.0          纯跨平台逻辑（可在 Linux 上跑真实验证）
+ ├─ Domains.cs        域名族判定 + 各族"可用性"校验规则
+ ├─ Dns/DnsCodec.cs    DNS 报文编解码（查询解析 / A 应答构造 / DoH 应答提取）
+ ├─ Dns/DohClient.cs   DoH 候选收集（阿里/腾讯/360 三端点并发+合并去重）
+ ├─ Probe/IpPool.cs    候选池（内置种子 + 官方网段 + DoH 结果，按族分桶）
+ ├─ Probe/Prober.cs    TCP / TLS / HTTP 三段式探测
+ ├─ Probe/GithubMeta.cs 同步 https://api.github.com/meta 的官方网段（6h 节流）
+ ├─ Accelerator.cs     选路：缓存 / 单飞 / 并发闸门 / 失败拉黑
+ ├─ DnsPacketServer.cs 极简 UDP DNS 服务器（收包不阻塞）
+ └─ DnsGateway.cs      查询分发（GitHub 走加速，其余原样转发）
+
+FastGithub.App       net8.0-windows  Windows 专有部分
+ ├─ Windows/WindowsDns.cs   WMI 读写网卡 DNS + 快照持久化 + 崩溃兜底
+ ├─ UpstreamForwarder.cs    非 GitHub 域名的原样透传
+ ├─ MainForm.cs             界面（按钮式开关，不用自定义 Switch 控件）
+ └─ Program.cs              单实例 + 全局异常兜底
+
+FastGithub.SelfTest  net8.0          构建机上的端到端自测（跑真实网络）
+```
+
+把 `DnsGateway` 放进 Core 而不是 WinForms 层，是为了让"最容易出错、最影响用户"的分发判据能被真实报文验证——上一版 Android 的教训是：只在真机上才暴露的问题，代价太高。
+
+## 4. DNS 接管与还原（最容易出人命的部分）
+
+### 4.1 接管方式
+
+用 WMI `Win32_NetworkAdapterConfiguration.SetDNSServerSearchOrder(["127.0.0.1"])` 逐张活动网卡改主 DNS。
+
+选 WMI 而不是 PowerShell `Set-DnsClientServerAddress` 的原因：不依赖外部进程、无编码/引号/执行策略问题、有**明确的数字返回码**可判断成败（`0` 成功，`1` 成功但需重启，`64/70/71/84/2147749896` 分别是"不支持/无效/被组策略锁定"等）。程序会把每个失败网卡的具体返回码写进日志。
+
+### 4.2 还原的语义（不能用"重置为自动"一刀切）
+
+`SetDNSServerSearchOrder(null)` 等价于"交回 DHCP"。若用户原本**手动**配过静态 DNS（例如 `1.1.1.1`、公司内网 DNS），一律重置就会把他的配置改成"自动获取"——这是改用户配置，不可接受。
+
+因此快照里对每张网卡记录两件事：
+
+- `HasStatic`：WMI 的 `DNSServerSearchOrder` 是否非空（非空 = 手动指定过）；
+- `StaticServers`：原本的列表。
+
+还原时：`HasStatic == true` → 按原列表逐条写回；否则 → 传 `null` 交回 DHCP。
+
+同时快照里还存了「当时实际生效的 DNS」（用 `NetworkInterface.GetAllNetworkInterfaces().GetIPProperties().DnsAddresses` 读，这是 WMI 读不到的 DHCP 下发值），用途是**当上游转发**，并在回环地址被排除后自动补 `223.5.5.5 / 119.29.29.29 / 180.76.76.76` 兜底。
+
+### 4.3 启动顺序（有讲究）
+
+```
+1. 先 bind 127.0.0.1:53（失败就报错退出，绝不动系统 DNS）
+2. 抓快照（必须在改动之前）
+3. 写 state.json（崩溃兜底）
+4. 应用 127.0.0.1
+5. 回读 WMI 自检：统计有多少网卡真的指向 127.0.0.1；为 0 则整体回滚
+6. ipconfig /flushdns
+```
+
+顺序反了会出现"系统 DNS 已经指向一个没人监听的端口"的窗口期，那期间用户会瞬断。
+
+### 4.4 三层崩遗兜底
+
+| 层 | 触发 | 动作 |
+| --- | --- | --- |
+| 正常停止 | 点停止 / 关窗 | 按快照还原 + flush + 删 state.json |
+| 启动自检 | 下次启动发现 state.json 残留 | 先还原，再让用户点启动 |
+| 未处理异常 | `ThreadException` / `UnhandledException` | 先尝试按 state.json 还原，再弹错误框 |
+
+## 5. 报文处理
+
+### 5.1 收
+
+`DnsPacketServer` 用 `UdpClient` 绑回环，收包循环只做"收 + 丢给线程池"，绝不 `await` 处理逻辑——否则一次冷启动（要跑 8 个 IP 的三段探测，几百毫秒）会把整机 DNS 一起拖住。并发处理上限 24，超出排队。
+
+### 5.2 分发（`DnsGateway`）
+
+- **畸形报文**：丢弃不回复（回复反而可能被用于放大攻击）。
+- **非 GitHub 域名**：原始字节原样转发上游，再把应答原样返回。不解析、不重组，因此 EDNS0 / DNSSEC / 私有 QTYPE 都不会被阉割。转发时校验事务 ID，避免串包。
+- **GitHub 域名 + A**：`ResolveWithinAsync(host, 1200ms)`，超出预算就退回已有缓存（允许过期）。
+- **GitHub 域名 + AAAA/其它类型**：显式回 NODATA（`rcode=0, ANCOUNT=0`）。这点很关键——若对 AAAA 返回空却让客户端等超时，浏览器会先卡几百毫秒才回落 IPv4。回 NODATA 是标准语义，客户端立刻走 A。
+- **探测全灭**：回空应答（TTL 30s），让客户端快速失败，而不是把污染 IP 交给它去握手失败。
+
+### 5.3 应答构造
+
+标准 12 字节头 + 原样回写的 QUESTION 段 + 最多 2 条 A 记录（名字压缩指针 `0xC0 0x0C`）+ 必要时回显 OPT（声明我方 UDP 载荷 1232，远大于应答体积，客户端不会退到 TCP）。TTL 60 秒，让网络变化能在 1 分钟内被系统重新问到。
+
+## 6. 选路算法（`Accelerator`）
+
+1. **候选**：DoH 结果（三端点并发，合并去重）→ 该族的 IP 池 → 该域名上次的结果，去重后按"未拉黑"过滤，上限 24 个。
+2. **并发探测**：全局并发闸门 12；每个 IP 做 TCP 连接 → TLS 握手（SNI 用域名，证书链必须验通，允许 `RemoteCertificateNameMismatch`，因为我们在验证的是"这个 IP 能不能当 GitHub 用"）→ HTTP 校验（按族规则）。
+3. **各族校验规则**：
+   - Web：`GET /`，接受 200–399 与 429
+   - Api：`GET /meta`，接受 200/429
+   - Codeload：`HEAD /octocat/Hello-World/zip/refs/heads/master`，仅 200/429
+   - Raw / Assets / Pages：只验 TLS（资源路径需要真实文件，打不中会误杀）
+4. **排序**：`ScoreMs = TcpMs + TlsMs`，取最优 2 个应答。
+5. **失败拉黑**：`host|ip` 15 分钟，避免每次都去撞同一个假边缘。
+6. **缓存**：成功 60s；全灭 30s。每域名单飞（同一域名并发查询只会触发一次探测）。
+7. **预热**：运行期间每 60s 强制刷新 6 个热点域名，用户主动访问时基本都在缓存命中路径上（实测冷启 869ms → 命中 2ms）。
+
+## 7. 构建机上的验证（为什么敢交付）
+
+本环境是 Linux，没有 Windows 机器也没有 KVM，无法跑 WinForms。策略是**把能验证的全验证掉**：
+
+`dotnet run -c Release --project tools/FastGithub.SelfTest` 实测输出（真实网络）：
+
+```
+PASS  DNS 编解码：A 查询 → 2 条 A 应答往返一致
+PASS  DNS 编解码：AAAA 查询必须回 NODATA（ANCOUNT=0）
+PASS  DNS 编解码：畸形报文必须抛 DnsFormatException 而不是越界
+PASS  域名族匹配：精确 / 后缀 / 非 GitHub 域名
+PASS  候选池：内置种子可用，且过滤私有地址
+PASS  DoH：github.com 能解析出至少 1 个 A 记录            （643 ms）
+PASS  三段式探测：对 DoH 结果中最靠前的 IP 完成 TCP+TLS+HTTP（tcp=5ms tls=10ms http=200）
+PASS  假边缘识别：把 example.com 的 IP 冒充 github.com → 已否决
+PASS  端到端：DnsGateway + 本地 DNS 服务器 → 选路 → 应答真实 A 记录
+      github.com → 20.205.243.166,20.6.7.17  用时 869 ms；第二次（缓存）2 ms
+      www.baidu.com（转发）→ 180.101.51.73,180.101.49.44  用时 10 ms
+PASS  端到端：非 GitHub 域名走 handler 的 null 分支
+```
+
+其中第二项曾**真的抓到 bug**：`ParseAAnswers` 把头部 `QDCOUNT(offset 4)` 和 `ANCOUNT(offset 6)` 读反了，导致所有 DoH 应答只被解析出 1 条记录、我们自己的应答被解析出 0 条。纯代码审阅很难发现，端到端报文一跑就暴露。
+
+**无法在此验证、需要用户在真机上确认的部分**（诚实说明）：
+
+- WinForms 界面的实际渲染与 DPI 表现；
+- WMI `SetDNSServerSearchOrder` 在该机器上的实际返回码（尤其被组策略/安全软件干预时）；
+- `requireAdministrator` 清单的效果（UAC 弹窗）。
+
+这些失败模式都设计成"**有日志、有提示、能回滚**"，而不是静默失效。
+
+## 8. 已知限制
+
+1. 只加速 IPv4（AAAA 一律 NODATA）。GitHub 的 IPv6 走不通时本来就该回落 IPv4，主动 NODATA 反而更快。
+2. 不做 TCP 承载的 DNS：应答恒定 ≤ 100 字节左右，不会有截断风险。
+3. 不处理 CNAME 链：DoH 上游通常已展平，A 记录直接给出。
+4. 单进程单实例；不支持作为 Windows 服务常驻（服务里没有交互界面，且改 DNS 的时机应与用户意图绑定）。
+5. 未做代码签名，首次运行需过 SmartScreen。
