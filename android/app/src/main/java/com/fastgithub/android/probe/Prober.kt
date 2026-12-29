@@ -28,6 +28,11 @@ class Prober {
          * false 不代表不可用（可能只是 body 没读全），只代表"没坐实"。
          */
         val verified: Boolean = false,
+        /**
+         * 实测下载速率（kbps），0 表示只做了握手 + 2KB 校验、没测。
+         * 单位换算：bytes * 8 / ms 就是 kbps（1 bit/ms = 1 kbps）。
+         */
+        val rateKbps: Int = 0,
     ) {
         val scoreMs: Int get() = tcpMs + tlsMs
     }
@@ -36,6 +41,26 @@ class Prober {
         host: String,
         ip: String,
         family: Family,
+    ): Result? = probeWith(host, ip, family, rateBytes = 0)
+
+    /**
+     * 定量下载测速：读最多 [rateBytes] 字节，用实测吞吐算 [Result.rateKbps]。
+     *
+     * 为什么必须单独一轮：2KB 跨不过 TCP 慢启动，读出来的"速率"只是 RTT 的代理，
+     * 不能当带宽用；真要分出谁下得快，必须多读一些。
+     */
+    fun probeRate(
+        host: String,
+        ip: String,
+        family: Family,
+        rateBytes: Int,
+    ): Result? = probeWith(host, ip, family, rateBytes)
+
+    private fun probeWith(
+        host: String,
+        ip: String,
+        family: Family,
+        rateBytes: Int,
         connectTimeoutMs: Int = 2000,
         readTimeoutMs: Int = 2500,
     ): Result? {
@@ -67,20 +92,26 @@ class Prober {
 
             var code: Int? = null
             var verified = false
+            var rateKbps = 0
             val rule: HttpRule? = family.rule
             if (rule != null) {
-                val probe = httpCheck(ssl, host, rule)
+                val cap = if (rateBytes > 0) rateBytes else BODY_CAP
+                val readMs = if (rateBytes > 0) RATE_BODY_READ_MS else BODY_READ_MS
+                val probe = httpCheck(ssl, host, rule, cap, readMs)
                 code = probe.code
                 if (code != null && !rule.accept(code)) {
                     return null      // 拿到明确错误状态 → 判定假边缘
                 }
                 if (code != null) {
                     // 没有内容指纹的族（HEAD/POST）状态行通过即算坐实
-                    verified = rule.needles.isEmpty() || containsAny(probe.body, rule.needles)
+                    verified = rule.needles.isEmpty() || containsAny(probe.head, rule.needles)
                 }
                 // code == null 表示没读到状态行（超时/对端不支持 HTTP）→ 降级为 TLS 可用
+                if (probe.bytes > 0 && probe.ms > 0) {
+                    rateKbps = (probe.bytes.toLong() * 8 / probe.ms).toInt()
+                }
             }
-            return Result(ip, tcpMs, tlsMs, code, verified)
+            return Result(ip, tcpMs, tlsMs, code, verified, rateKbps)
         } catch (_: Exception) {
             return null
         } finally {
@@ -95,7 +126,8 @@ class Prober {
         }
     }
 
-    private data class HttpProbe(val code: Int?, val body: ByteArray?)
+    /** head 是前 [BODY_CAP] 字节（够核对指纹）；bytes/ms 是这一轮真实读到的量与耗时。 */
+    private data class HttpProbe(val code: Int?, val head: ByteArray?, val bytes: Int, val ms: Long)
 
     /**
      * 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 [BODY_CAP] 字节。
@@ -103,7 +135,13 @@ class Prober {
      * 反封锁：请求头是完整桌面 Chrome 头，Accept-Encoding 固定 identity（要能核对明文），
      * 首页带 Range 只取 2KB，不发送 Cookie / Referer，一个 IP 一次探测只发一个请求。
      */
-    private fun httpCheck(ssl: SSLSocket, host: String, rule: HttpRule): HttpProbe {
+    private fun httpCheck(
+        ssl: SSLSocket,
+        host: String,
+        rule: HttpRule,
+        capBytes: Int,
+        readMs: Int,
+    ): HttpProbe {
         val req = buildString {
             append(rule.method).append(' ').append(rule.path).append(" HTTP/1.1\r\n")
             append("Host: ").append(host).append("\r\n")
@@ -122,35 +160,42 @@ class Prober {
         }
 
         val input = ssl.inputStream
-        val line = readLine(input, 1024) ?: return HttpProbe(null, null)
-        val code = line.split(' ').getOrNull(1)?.toIntOrNull() ?: return HttpProbe(null, null)
+        val line = readLine(input, 1024) ?: return HttpProbe(null, null, 0, 0)
+        val code = line.split(' ').getOrNull(1)?.toIntOrNull() ?: return HttpProbe(null, null, 0, 0)
 
         // 不需要内容、或状态已经明确不对：到此为止，不浪费带宽
-        if (rule.needles.isEmpty() || !rule.accept(code)) return HttpProbe(code, null)
+        if (rule.needles.isEmpty() || !rule.accept(code)) return HttpProbe(code, null, 0, 0)
 
         // 跳过响应头（找到空行）
         var headerBytes = 0
         while (headerBytes < 8192) {
-            val h = readLine(input, 2048) ?: return HttpProbe(code, null)
+            val h = readLine(input, 2048) ?: return HttpProbe(code, null, 0, 0)
             headerBytes += h.length + 2
             if (h.isEmpty()) break
         }
 
-        // 只读前 BODY_CAP 字节，读满即放手（服务端忽略 Range 时也不会拖全量）
-        ssl.soTimeout = BODY_READ_MS
-        val acc = java.io.ByteArrayOutputStream(BODY_CAP)
+        // 读满 capBytes 字节或 readMs 用完就放手（服务端忽略 Range 时也不会拖全量）。
+        // 同时统计"字节数 / 耗时"，这就是这一轮的实测吞吐。
+        ssl.soTimeout = readMs
+        val t0 = System.nanoTime()
+        val head = java.io.ByteArrayOutputStream(minOf(capBytes, BODY_CAP))
         val buf = ByteArray(512)
-        while (acc.size() < BODY_CAP) {
-            val want = minOf(buf.size, BODY_CAP - acc.size())
+        var total = 0
+        while (total < capBytes) {
+            val want = minOf(buf.size, capBytes - total)
             val n = try {
                 input.read(buf, 0, want)
             } catch (_: Exception) {
                 break
             }
             if (n <= 0) break
-            acc.write(buf, 0, n)
+            total += n
+            if (head.size() < BODY_CAP) {
+                head.write(buf, 0, minOf(n, BODY_CAP - head.size()))
+            }
         }
-        return HttpProbe(code, acc.toByteArray())
+        val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+        return HttpProbe(code, head.toByteArray(), total, ms)
     }
 
     /** 大小写不敏感的子串匹配（chunked 传输下内容前会夹 chunk 长度行，用包含判断即可）。 */
@@ -185,5 +230,8 @@ class Prober {
 
         /** 读 body 的独立小预算：读不到就降级，不让它拖垮整次探测。 */
         const val BODY_READ_MS = 400
+
+        /** 定量测速时 body 的预算：32KB 在 1Mbps 上也要 260ms，400ms 会误判成慢。 */
+        const val RATE_BODY_READ_MS = 1200
     }
 }
