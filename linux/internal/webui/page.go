@@ -92,6 +92,9 @@ const pageHTML = `<!DOCTYPE html>
   var hasOlder = false;
   var firstSeq = 0, lastSeq = 0;
 
+  var IDLE_BACK_MS = 10000; // 上翻后静止多久自动回到底部
+  var lastInteract = Date.now();
+
   var MAX_DOM = 3000;        // DOM 最多保留的行数
   var PAGE = 200;            // 每次向上懒加载的行数
 
@@ -189,10 +192,25 @@ const pageHTML = `<!DOCTYPE html>
   // ---- 用户滚动
   logEl.addEventListener('scroll', function () {
     if (programmatic) return;           // 程序滚动不计入
+    lastInteract = Date.now();
     following = atBottom();
     updatePausedBanner();
     if (atTop()) loadOlder();
   }, { passive: true });
+
+  // 滚轮、按住拖动、触摸、按键：都算"人还在看"，静止计时从此刻重新开始
+  ['wheel', 'mousedown', 'touchstart', 'touchmove', 'keydown'].forEach(function (ev) {
+    logEl.addEventListener(ev, function () { lastInteract = Date.now(); }, { passive: true });
+  });
+
+  // 静止 10 秒仍停在历史里 → 自动回到底部继续跟随（只补"人已经走了"，不改变手动暂停的语义）
+  setInterval(function () {
+    if (following) return;
+    if (Date.now() - lastInteract < IDLE_BACK_MS) return;
+    following = true;
+    updatePausedBanner();
+    scrollToBottom();
+  }, 1000);
 
   pausedEl.addEventListener('click', function () {
     following = true;

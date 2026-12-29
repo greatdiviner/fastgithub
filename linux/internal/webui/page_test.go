@@ -23,6 +23,8 @@ func TestPanelStickyRules(t *testing.T) {
 		{"before=", "滚顶懒加载消失了"},
 		{"scrollTop = prevTop + grew", "懒加载后没有补偿滚动位置（会瞬移）"},
 		{"scrollHeight - logEl.scrollTop - logEl.clientHeight < 24", "粘底判定阈值变了"},
+		{"var IDLE_BACK_MS = 10000", "静止自动回底的阈值变了"},
+		{"Date.now() - lastInteract < IDLE_BACK_MS", "上翻后静止 10 秒自动回底的判定丢了"},
 	}
 	for _, n := range needles {
 		if !strings.Contains(page, n.snippet) {
