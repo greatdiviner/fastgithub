@@ -35,6 +35,33 @@ public sealed class Accelerator : IDisposable
 
     public IpPool Pool { get; } = new();
 
+    /// <summary>
+    /// 最近一次"上层真的来问 GitHub 域名"的时刻。预热节奏只看它：
+    /// 活跃（3 分钟内有人问）按 60 秒一轮；空闲逐级退避到 5 分钟 / 30 分钟 / 2 小时。
+    /// </summary>
+    private long _lastDemandAt = Environment.TickCount64;
+    private volatile bool _warmRequested = true;
+
+    /// <summary>上层来查加速域名时调用（每次 DNS 查询，不是预热自己）。</summary>
+    public void NoteDemand()
+    {
+        var now = Environment.TickCount64;
+        var prev = Interlocked.Read(ref _lastDemandAt);
+        Interlocked.Exchange(ref _lastDemandAt, now);
+        // 从空闲被唤醒：用户又开始用了，立刻补一轮，别等退避间隔到点
+        if (now - prev >= WarmScheduler.ActiveWindowMs) _warmRequested = true;
+    }
+
+    public long IdleMs => Environment.TickCount64 - Interlocked.Read(ref _lastDemandAt);
+
+    /// <summary>取出并清除"需要立刻预热"的标志。</summary>
+    public bool ConsumeWarmRequest()
+    {
+        if (!_warmRequested) return false;
+        _warmRequested = false;
+        return true;
+    }
+
     public Accelerator(Action<string> log) => _log = log ?? (_ => { });
 
     public async Task<List<string>> ResolveAsync(string host, CancellationToken ct = default)
@@ -230,6 +257,24 @@ public sealed class Accelerator : IDisposable
         _cache.Clear();
         _blacklist.Clear();
         _log("已清空 IP 缓存与假边缘拉黑表");
+    }
+
+    /// <summary>
+    /// 网络变化后的完整动作：作废旧结论 + 立刻在新网络上重测热点域名。
+    ///
+    /// 只清缓存是不够的——那只是把重算推迟到下一次用户查询；而换网后的第一分钟正是
+    /// 用户最容易感知"慢"的时刻，必须主动把新出口下的最快 IP 测出来。
+    /// </summary>
+    public async Task OnNetworkChangedAsync(CancellationToken ct = default)
+    {
+        InvalidateCache();
+        try
+        {
+            await RefreshWarmAsync(ct);
+        }
+        catch (OperationCanceledException)
+        {
+        }
     }
 
     public int CachedHostCount => _cache.Count;
