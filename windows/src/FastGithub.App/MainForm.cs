@@ -35,6 +35,12 @@ public sealed class MainForm : Form
     private readonly TextBox _logBox = new();
     private readonly System.Windows.Forms.Timer _statsTimer = new();
 
+    /// <summary>
+    /// 网络变化防抖：一次换网会连发多个 NetworkAddressChanged（网卡上下线、路由重算、VPN 起落），
+    /// 合并成一次处理，否则会把同一批 IP 连续重测好几遍。
+    /// </summary>
+    private readonly System.Windows.Forms.Timer _netTimer = new();
+
     private Accelerator _accel;
     private DnsPacketServer _server;
     private UpstreamForwarder _upstream;
@@ -69,6 +75,10 @@ public sealed class MainForm : Form
         BuildUi();
         Load += OnFormLoad;
         FormClosing += OnFormClosing;
+
+        _netTimer.Interval = 1500;
+        _netTimer.Tick += OnNetTimerTick;
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
     }
 
     // ------------------------------------------------------------------ UI
@@ -235,6 +245,9 @@ public sealed class MainForm : Form
     private async void OnFormClosing(object sender, FormClosingEventArgs e)
     {
         AppLog.Appended -= OnLogAppended;
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+        _netTimer.Stop();
+        _logIdleTimer.Stop();
         if (!_running) return;
 
         // 关窗时必须把 DNS 还回去，否则用户一退出就断网。
@@ -403,6 +416,60 @@ public sealed class MainForm : Form
     private Task<byte[]> HandleQueryAsync(byte[] packet, CancellationToken ct)
         => _gateway != null ? _gateway.HandleAsync(packet, ct) : Task.FromResult<byte[]>(null);
 
+    // ------------------------------------------------------------------ 网络变化
+
+    private void OnNetworkAddressChanged(object sender, EventArgs e)
+    {
+        // 事件在非 UI 线程触发；只做"排队"，重活留给计时器回调
+        if (IsDisposed || !_running) return;
+        try { BeginInvoke(new Action(QueueNetworkRefresh)); } catch { }
+    }
+
+    /// <summary>重启计时器：1.5s 内的连续事件只处理最后一次。</summary>
+    private void QueueNetworkRefresh()
+    {
+        if (IsDisposed) return;
+        _netTimer.Stop();
+        _netTimer.Start();
+    }
+
+    /// <summary>
+    /// 换网（换 WiFi / 插拔网线 / 切热点 / 起落 VPN）后最优 IP 完全不同，旧结论全部作废。
+    /// 这里做三件事：换上游 DNS、清缓存与拉黑表、立刻在新网络上重测热点域名，
+    /// 而不是等下一次用户查询或下一个 60 秒预热周期。
+    /// </summary>
+    private void OnNetTimerTick(object sender, EventArgs e)
+    {
+        _netTimer.Stop();
+        if (IsDisposed || !_running || _accel == null) return;
+
+        Log("检测到网络变化，作废旧选路并重新测速");
+        try
+        {
+            var fresh = WindowsDns.CurrentUpstreams(_snapshot?.Adapters);
+            if (fresh.Count > 0)
+            {
+                _upstream?.Update(fresh);
+                Log($"上游 DNS 更新为 {string.Join(", ", fresh)}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("更新上游 DNS 失败：" + ex.Message);
+        }
+
+        _accel.InvalidateCache();
+        // 有人正在用才立刻重测；后台空闲时换网只作废、不烧流量，等下一个请求再叫醒。
+        if (_accel.IdleMs >= WarmScheduler.ActiveWindowMs) return;
+        var ct = _warmCts?.Token ?? CancellationToken.None;
+        _ = Task.Run(async () =>
+        {
+            try { await _accel.RefreshWarmAsync(ct); }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { AppLog.Write("换网后重测异常：" + ex.Message); }
+        }, ct);
+    }
+
     // ------------------------------------------------------------------ 预热
 
     private void StartWarmLoop()
@@ -412,22 +479,40 @@ public sealed class MainForm : Form
 
         _ = Task.Run(async () =>
         {
+            long nextWarmAt = 0;
+            long lastLogged = -1;
             while (!ct.IsCancellationRequested)
             {
-                try
+                var now = Environment.TickCount64;
+                var idle = _accel.IdleMs;
+                var interval = WarmScheduler.IntervalMs(idle);
+                if (interval != lastLogged)
                 {
-                    await _accel.RefreshWarmAsync(ct);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    AppLog.Write("预热异常：" + ex.Message);
+                    lastLogged = interval;
+                    AppLog.Write(interval == WarmScheduler.ActiveIntervalMs
+                        ? "预热节奏：60 秒一轮（检测到 GitHub 请求）"
+                        : $"空闲 {idle / 60_000} 分钟，预热间隔放宽到 {WarmScheduler.Describe(interval)}");
                 }
 
-                try { await Task.Delay(60_000, ct); }
+                if (_accel.ConsumeWarmRequest() || now >= nextWarmAt)
+                {
+                    try
+                    {
+                        await _accel.RefreshWarmAsync(ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLog.Write("预热异常：" + ex.Message);
+                    }
+                    nextWarmAt = Environment.TickCount64 + interval;
+                }
+
+                // 1 秒粒度检查：空闲退避时几乎空转，但任何真实请求都能在 1 秒内把预热叫醒
+                try { await Task.Delay(1000, ct); }
                 catch { return; }
             }
         });
@@ -445,12 +530,13 @@ public sealed class MainForm : Form
         try
         {
             _accel ??= new Accelerator(msg => AppLog.Write("selector  " + msg));
+            // 顺序很重要：先作废旧结论，再预热。反过来会把自己刚测好的结果立刻清掉。
+            _accel.InvalidateCache();
             await Task.Run(async () =>
             {
                 await _accel.SyncMetaAsync(true);
                 await _accel.RefreshWarmAsync();
             });
-            _accel.InvalidateCache();
             Log("IP 池已刷新：" + PoolSummary());
         }
         catch (Exception ex)
@@ -582,6 +668,11 @@ public sealed class MainForm : Form
     {
         _logBox.MouseWheel += (_, _) => UpdateLogFollow();
         _logBox.MouseUp += (_, _) => UpdateLogFollow();
+        _logBox.MouseDown += (_, _) => _lastLogInteract = Environment.TickCount64;
+
+        _logIdleTimer.Interval = 1000;
+        _logIdleTimer.Tick += OnLogIdleTick;
+        _logIdleTimer.Start();
         _logBox.KeyUp += (_, e) =>
         {
             if (e.KeyCode is Keys.Up or Keys.Down or Keys.PageUp or Keys.PageDown
@@ -607,6 +698,14 @@ public sealed class MainForm : Form
 
     private bool _wasMinimized;
     private bool _scrollPending;
+
+    /// <summary>
+    /// 用户向上翻看历史后，若 10 秒内没有任何操作（滚轮、拖动、按键）就自动回到底部继续跟随。
+    /// 只补"人已经走了"这一种情形，不改变"手动滚动即暂停跟随"的原有语义。
+    /// </summary>
+    private const int LogIdleBackMs = 10_000;
+    private readonly System.Windows.Forms.Timer _logIdleTimer = new();
+    private long _lastLogInteract = Environment.TickCount64;
 
     private void OnFormResize(object sender, EventArgs e)
     {
@@ -649,9 +748,22 @@ public sealed class MainForm : Form
         BeginInvoke(new Action(() =>
         {
             if (IsDisposed || _rebuildingLog) return;
+            _lastLogInteract = Environment.TickCount64;   // 任何一次真实滚动都在刷新静止计时
             _followLog = IsLogAtBottom();
             if (IsLogAtTop()) LoadOlderLogs();
         }));
+    }
+
+    /// <summary>
+    /// 静止 10 秒就回到底部：翻完历史后没人再动，界面不该一直吊在半截。
+    /// 判定只在"未跟随"时进行，跟随状态下计时器什么都不做。
+    /// </summary>
+    private void OnLogIdleTick(object sender, EventArgs e)
+    {
+        if (IsDisposed || _followLog || _rebuildingLog) return;
+        if (Environment.TickCount64 - _lastLogInteract < LogIdleBackMs) return;
+        _followLog = true;
+        QueueScrollToBottom();
     }
 
     private bool IsLogAtTop()
