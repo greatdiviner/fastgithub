@@ -200,6 +200,23 @@ const pageHTML = `<!DOCTYPE html>
     scrollToBottom();
   });
 
+  // 页面重新可见（切回标签页、浏览器冻结后恢复、前进后退缓存命中）时一律复位为粘底。
+  // 与 Android 端 onResume / Windows 端最小化恢复同一口径：
+  // 离开期间可能发生重排或内容补齐，回来时停在中间只会让人以为"日志卡住了"。
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible') return;
+    following = true;
+    updatePausedBanner();
+    scrollToBottom();
+  });
+
+  window.addEventListener('pageshow', function (e) {
+    if (!e.persisted) return;   // 正常加载由首屏逻辑负责，只有 bfcache 复活才需要补
+    following = true;
+    updatePausedBanner();
+    scrollToBottom();
+  });
+
   // ---- 轮询
   function poll() {
     fetch('/api/logs?after=' + lastSeq)
@@ -239,6 +256,8 @@ const pageHTML = `<!DOCTYPE html>
       appendLines(d.lines);
       // 首次进入直接贴底（等一帧让布局完成，否则算的是旧高度）
       requestAnimationFrame(function () { scrollToBottom(); });
+      // 等宽字体加载完行高会变，再补一次；否则首屏会停在倒数第二屏
+      setTimeout(function () { if (following) scrollToBottom(); }, 120);
     })
     .catch(function () {});
 
