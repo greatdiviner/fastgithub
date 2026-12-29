@@ -11,11 +11,22 @@ namespace FastGithub.App;
 /// </summary>
 public sealed class UpstreamForwarder
 {
-    private readonly string[] _servers;
+    private volatile string[] _servers;
     private readonly Action<string> _log;
     private int _cursor = -1;
 
     public IReadOnlyList<string> Servers => _servers;
+
+    /// <summary>
+    /// 换网后上游 DNS 可能整套都换了：整表替换而不是拼接/前置，
+    /// 否则旧网段的 DNS 会一直排在前面，每次转发都得先超时一次才轮到新地址。
+    /// </summary>
+    public void Update(IEnumerable<string> servers)
+    {
+        var next = servers?.Where(s => !string.IsNullOrWhiteSpace(s)).Distinct().ToArray()
+                   ?? Array.Empty<string>();
+        if (next.Length > 0) _servers = next;
+    }
 
     public UpstreamForwarder(IEnumerable<string> servers, Action<string> log)
     {
@@ -27,10 +38,12 @@ public sealed class UpstreamForwarder
     {
         if (query == null || query.Length < 12 || _servers.Length == 0) return null;
 
+        var servers = _servers;   // 取一次快照，避免遍历途中被 Update 换掉
+        if (servers.Length == 0) return null;
         var start = Interlocked.Increment(ref _cursor);
-        for (var i = 0; i < _servers.Length; i++)
+        for (var i = 0; i < servers.Length; i++)
         {
-            var server = _servers[((start + i) % _servers.Length + _servers.Length) % _servers.Length];
+            var server = servers[((start + i) % servers.Length + servers.Length) % servers.Length];
             if (!IPAddress.TryParse(server, out var addr)) continue;
 
             try

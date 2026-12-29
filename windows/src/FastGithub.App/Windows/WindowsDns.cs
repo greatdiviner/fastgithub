@@ -122,6 +122,31 @@ public static class WindowsDns
         return snapshot;
     }
 
+    /// <summary>
+    /// 网络切换后重新采集上游 DNS。换了 WiFi / 换了热点，上游解析器往往整套都变了，
+    /// 继续用启动时快照就会一直往旧网段的 DNS 上发（多半不可达）。
+    /// 与抓快照时同一条规则：排除回环（那已经是本程序自己）、只留 IPv4、去重、补公共 DNS 兜底。
+    /// </summary>
+    public static List<string> CurrentUpstreams(IEnumerable<DnsAdapterInfo> adapters)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var list = new List<string>();
+        var candidates = EffectiveDnsMap().Values.SelectMany(v => v);
+        if (adapters != null) candidates = candidates.Concat(adapters.SelectMany(a => a.EffectiveServers));
+        foreach (var ip in candidates)
+        {
+            if (!IPAddress.TryParse(ip, out var addr)) continue;
+            if (addr.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) continue;
+            if (IPAddress.IsLoopback(addr)) continue;
+            if (seen.Add(ip)) list.Add(ip);
+        }
+        foreach (var fallback in new[] { "223.5.5.5", "119.29.29.29", "180.76.76.76" })
+        {
+            if (seen.Add(fallback)) list.Add(fallback);
+        }
+        return list;
+    }
+
     /// <summary>用 .NET 网络栈读取「此刻实际生效」的 DNS（含 DHCP 下发，这是 WMI 给不了的）。</summary>
     private static Dictionary<string, List<string>> EffectiveDnsMap()
     {
