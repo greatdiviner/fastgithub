@@ -1,0 +1,315 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/greatdiviner/fastgithub/linux/internal/core"
+	"github.com/greatdiviner/fastgithub/linux/internal/server"
+	"github.com/greatdiviner/fastgithub/linux/internal/system"
+	"github.com/greatdiviner/fastgithub/linux/internal/webui"
+)
+
+type runOptions struct {
+	listen     string
+	noResolv   bool
+	verbose    bool
+	logFile    string
+	doh        []string
+	resolvPath string
+	web        string
+}
+
+const (
+	pidPath       = "/run/fastgithub.pid"
+	defaultListen = "127.0.0.1:53"
+	answerTTL     = 60 // DNS 应答 TTL（秒），与内部缓存对齐
+	dnsBudget     = 900 * time.Millisecond
+	maxAnswers    = 2
+	refreshEvery  = 60 * time.Second
+	upstreamWait  = 2 * time.Second
+)
+
+// runForeground 是前台主循环。systemd 与手工 `sudo fastgithub run` 都走这里。
+func runForeground(o runOptions) int {
+	var st system.ResolvConf
+	if o.resolvPath != "" {
+		st.Path = o.resolvPath
+		st.StatePath = filepath.Join(filepath.Dir(o.resolvPath), "fastgithub-dns-state.json")
+	} else {
+		r := system.DefaultResolvConf()
+		st = *r
+	}
+	host, _, err := net.SplitHostPort(o.listen)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "监听地址不合法 %q：%v\n", o.listen, err)
+		return 2
+	}
+	st.ListenIP = host
+
+	// 日志：同时进 journal/stderr 与文件（文件是为了 `fastgithub logs` 好用）
+	var writers []io.Writer
+	writers = append(writers, os.Stderr)
+	if o.logFile != "" {
+		if err := os.MkdirAll(filepath.Dir(o.logFile), 0o755); err == nil {
+			if f, err := os.OpenFile(o.logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				writers = append(writers, f)
+				defer f.Close()
+			}
+		}
+	}
+	log := core.NewLogger(500, o.verbose, io.MultiWriter(writers...))
+
+	banner(log, o)
+
+	// ---- 1. 先自愈：上次若异常退出，当前 resolv.conf 是"我们自己写的"，
+	//         必须还原后才能读到真实上游，否则会把自己的地址当上游，形成死循环。
+	if st.Pending() {
+		log.Warnf("检测到上次异常退出（残留状态文件），先还原系统 DNS")
+		if err := st.Restore(); err != nil {
+			log.Warnf("还原失败：%v", err)
+		}
+	}
+
+	upstreamServers := st.UpstreamCandidates()
+	if len(upstreamServers) == 0 {
+		upstreamServers = []string{"223.5.5.5:53", "119.29.29.29:53"}
+		log.Warnf("未能从%s读到 nameserver，使用公共 DNS 作为上游", st.Path)
+	}
+
+	bypass := core.NewBypass(upstreamServers)
+	pool := core.NewIpPool()
+	accel := core.NewAccelerator(log, bypass, pool)
+	if len(o.doh) > 0 {
+		accel.Doh().SetEndpoints(o.doh)
+	}
+	upstream := server.NewUpstream(upstreamServers)
+
+	// ---- 2. 起 DNS 服务器（先起，再改系统配置：宁可"监听了但没接管"，
+	//         也不要"接管了但没人应答"——后者会让全机 DNS 直接失败）
+	srv, err := server.New(o.listen, makeHandler(log, accel, upstream), log)
+	if err != nil {
+		log.Warnf("无法监听 %s：%v", o.listen, err)
+		log.Warnf("53 端口可能已被占用（dnsmasq / systemd-resolved 的 127.0.0.1:53 / AdGuardHome）。")
+		log.Warnf("可用 --listen 127.0.0.1:5353 换端口，或在 --no-resolv 模式下自行配置转发。")
+		return 3
+	}
+	srv.Start()
+	log.Infof("DNS 服务器已监听 %s", srv.Addr())
+
+	// ---- 3. 接管系统 DNS
+	installed := false
+	if !o.noResolv {
+		if err := st.Install(); err != nil {
+			log.Warnf("写入 %s 失败：%v", st.Path, err)
+			log.Warnf("需要 root 权限；或使用 --no-resolv 并自行把上游指向 %s", o.listen)
+		} else {
+			installed = true
+			log.Infof("系统 DNS 已指向 %s（原配置已备份，停止时还原）", o.listen)
+		}
+	} else {
+		log.Infof("--no-resolv：未修改系统 DNS，请自行把上游指向 %s", o.listen)
+	}
+
+	// ---- 4. 本地面板（可选）
+	if o.web != "" {
+		ui := webui.New(log, accel, func() webui.Status {
+			return webui.Status{
+				Running:   true,
+				Listen:    o.listen,
+				Upstream:  upstreamServers,
+				CacheSize: accel.CacheSize(),
+				Total:     log.Total(),
+				Version:   version,
+			}
+		})
+		if err := ui.Start(o.web); err != nil {
+			log.Warnf("无法启动面板 %s：%v（可用 --web 换端口，或 --web=\"\" 关闭）", o.web, err)
+		} else {
+			log.Infof("面板已启动：http://%s", o.web)
+			defer ui.Stop()
+		}
+	}
+
+	writePid()
+	defer removePid()
+
+	// ---- 4. 预热 + 周期性刷新
+	stopCh := make(chan struct{})
+	go warmLoop(log, accel, stopCh)
+
+	// ---- 5. 网络变化监听
+	watcher := system.NewNetWatcher(10*time.Second, func() {
+		log.Infof("检测到默认路由变化")
+		accel.OnNetworkChanged()
+		// 换网后上游 DNS 也可能变（家用路由器换了一个）。从备份的原始配置重读。
+		if servers := st.UpstreamCandidates(); len(servers) > 0 {
+			bypass.SetServers(servers)
+			log.Infof("上游 DNS 更新为 %s", strings.Join(servers, ","))
+		}
+	})
+	go watcher.Run(stopCh)
+
+	// ---- 6. 等信号，退出前必须还原
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	for {
+		sig := <-sigCh
+		if sig == syscall.SIGHUP {
+			log.Infof("收到 SIGHUP：重新测速")
+			go accel.OnNetworkChanged()
+			continue
+		}
+		log.Infof("收到 %v，正在退出", sig)
+		break
+	}
+
+	close(stopCh)
+	srv.Stop()
+	if installed {
+		if err := st.Restore(); err != nil {
+			log.Warnf("还原 %s 失败：%v", st.Path, err)
+			log.Warnf("请手工执行 `fastgithub restore`，或把 nameserver 改回原值")
+		} else {
+			log.Infof("已还原 %s", st.Path)
+		}
+	}
+	log.Infof("已停止")
+	return 0
+}
+
+func banner(log *core.Logger, o runOptions) {
+	log.Infof("FastGithub for Linux 启动")
+	log.Infof("模式：只接管 DNS（不改 TLS、不做代理、不转发用户流量）")
+	log.Infof("监听 %s，%s", o.listen, ternary(o.noResolv, "不修改系统 DNS", "将接管系统 DNS"))
+}
+
+func ternary(c bool, a, b string) string {
+	if c {
+		return a
+	}
+	return b
+}
+
+// makeHandler 是查询分发网关。
+//
+//	非加速域名 / 非 A·AAAA 查询 → 原样转发上游
+//	加速域名的 AAAA          → NODATA（把客户端逼到 IPv4）
+//	加速域名的 A              → 选路结果（最多 2 条）
+func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Upstream) server.Handler {
+	return func(query []byte) []byte {
+		q, err := core.ParseQuery(query)
+		if err != nil {
+			log.Debugf("无法解析的查询（%d 字节）：%v", len(query), err)
+			return nil
+		}
+		host := strings.ToLower(q.Name)
+		fam := core.FamilyOf(host)
+
+		isA := q.QType == core.TypeA
+		isAAAA := q.QType == core.TypeAAAA
+		if fam == "" || (!isA && !isAAAA) {
+			resp, err := upstream.Forward(query, upstreamWait)
+			if err != nil {
+				log.Debugf("上游转发失败 %s：%v", host, err)
+				return nil
+			}
+			return resp
+		}
+		if isAAAA {
+			// 加速域名只给 IPv4：给 v6 会让客户端绕过整套选路
+			return core.BuildResponse(q, nil, answerTTL, 0)
+		}
+
+		ips := accel.ResolveWithin(host, dnsBudget)
+		if len(ips) == 0 {
+			log.Warnf("%s 暂无可用 IP，回退上游", host)
+			resp, err := upstream.Forward(query, upstreamWait)
+			if err != nil {
+				return nil
+			}
+			return resp
+		}
+		if len(ips) > maxAnswers {
+			ips = ips[:maxAnswers]
+		}
+		return core.BuildResponse(q, ips, answerTTL, 0)
+	}
+}
+
+func warmLoop(log *core.Logger, accel *core.Accelerator, stop <-chan struct{}) {
+	// 启动时先同步一次官方网段（force），再预热热点域名
+	accel.RefreshWarm()
+	t := time.NewTicker(refreshEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+			accel.RefreshWarm()
+		}
+	}
+}
+
+func writePid() {
+	if err := os.MkdirAll("/run", 0o755); err == nil {
+		_ = os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644)
+	}
+}
+
+func removePid() { _ = os.Remove(pidPath) }
+
+// 用于 status 子命令
+func pidRunning() (int, bool) {
+	b, err := os.ReadFile(pidPath)
+	if err != nil {
+		return 0, false
+	}
+	var pid int
+	if _, err := fmt.Sscanf(string(b), "%d", &pid); err != nil {
+		return 0, false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return 0, false
+	}
+	// 信号 0：只探测进程是否存在
+	if err := p.Signal(syscall.Signal(0)); err != nil {
+		return 0, false
+	}
+	return pid, true
+}
+
+// dialSelf 用于 run 启动后自检"本机 DNS 是否真的能应答"。
+func dialSelf(addr string) error {
+	c, err := net.DialTimeout("udp", addr, time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_, err = c.Write(core.BuildQuery("github.com", core.TypeA, 1232))
+	if err != nil {
+		return err
+	}
+	buf := make([]byte, 512)
+	n, err := c.Read(buf)
+	if err != nil {
+		return err
+	}
+	if n < 12 {
+		return fmt.Errorf("short response")
+	}
+	return nil
+}
+
+var _ = context.Background
