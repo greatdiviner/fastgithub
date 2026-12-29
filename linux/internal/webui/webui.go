@@ -106,6 +106,10 @@ func (u *UI) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte(pageHTML))
 }
 
+// Page 返回内嵌面板的 HTML。自检据此断言关键行为（如回前台复位粘底）确实在页面里，
+// 避免改 JS 时把这些规则漏掉。
+func Page() string { return pageHTML }
+
 func (u *UI) handleState(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, u.state())
 }
