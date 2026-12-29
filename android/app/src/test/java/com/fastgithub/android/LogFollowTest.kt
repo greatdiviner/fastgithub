@@ -56,4 +56,36 @@ class LogFollowTest {
         // 用户读历史期间会持续有新日志进来，不能因为"内容变化"就恢复跟随
         assertFalse("持续有新日志也不应自动恢复", f.following)
     }
+
+    @Test
+    fun autoRestickAfterIdleTenSeconds() {
+        val f = LogFollow()
+        f.onUserScrolled(hasNewerBelow = true, nowMs = 1_000)
+        assertFalse("刚滑走不应立刻回底", f.shouldAutoRestick(10_999))
+        assertTrue("静止满 10 秒应回底", f.shouldAutoRestick(11_000))
+    }
+
+    @Test
+    fun idleTimerResetsOnFurtherInput() {
+        val f = LogFollow()
+        f.onUserScrolled(hasNewerBelow = true, nowMs = 1_000)
+        f.onUserInput(nowMs = 8_000)          // 手指又按了一下
+        assertFalse("有人动过，静止计时应从此刻重算", f.shouldAutoRestick(15_000))
+        assertTrue("再满 10 秒仍应回底", f.shouldAutoRestick(18_000))
+    }
+
+    @Test
+    fun autoRestickOnlyOnce() {
+        val f = LogFollow()
+        f.onUserScrolled(hasNewerBelow = true, nowMs = 1_000)
+        assertTrue(f.autoRestick(11_000))
+        assertFalse("回底后已是跟随状态，不应再触发", f.autoRestick(12_000))
+        assertTrue(f.following)
+    }
+
+    @Test
+    fun followingPanelNeverTriggersRestick() {
+        val f = LogFollow()
+        assertFalse("本来就在底部，没有可回的地方", f.shouldAutoRestick(999_999))
+    }
 }
