@@ -20,6 +20,9 @@ type Result struct {
 	ScoreMs int64 // tcp + tls
 	Code    int   // HTTP 校验状态码，0 表示未做/未读到
 	Verdict Verdict
+	// Verified 表示内容指纹真的命中了：不光状态行对，还真读到了该族应有的内容。
+	// false 不代表不可用（可能只是 body 没读全），只代表"没坐实"。
+	Verified bool
 }
 
 // 探测超时。与 Windows / Android 版保持相同量级：
@@ -28,6 +31,20 @@ const (
 	tcpTimeout  = 2 * time.Second
 	tlsTimeout  = 2500 * time.Millisecond
 	httpTimeout = 2 * time.Second
+
+	// bodyCap 是一次探测最多读的响应体字节数；bodyReadMs 是读它的独立小预算。
+	// 读不到就降级（Verified=false），绝不因为它拖垮整次探测。
+	bodyCap    = 2048
+	bodyReadMs = 400 * time.Millisecond
+)
+
+// 请求头与 Windows / Android 版逐字一致：必须是完整的桌面 Chrome 头。
+// 自定义 UA、空 UA、"Accept: */*" 这三样凑在一起，几乎必然被 CDN 归入非浏览器流量。
+const (
+	browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+		"(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	acceptHeader   = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+	acceptLanguage = "zh-CN,zh;q=0.9,en;q=0.8"
 )
 
 // Prober 对单个 IP 做三段式探测：TCP → TLS(SNI=host) → 族级 HTTP 校验。
@@ -78,7 +95,7 @@ func (p *Prober) Probe(ctx context.Context, host string, ip net.IP, fam Family) 
 	// 第三段：族级 HTTP 校验（RAW / ASSETS / PAGES 跳过）
 	rule, ok := Rules[fam]
 	if ok && !rule.SkipHTTP() {
-		code, err := httpCheck(tlsConn, host, rule)
+		code, body, err := httpCheck(tlsConn, host, rule)
 		if err != nil {
 			// 读不到状态行 = 对端不按 HTTP 应答。降级通过，不否决：
 			// 否则会把"正常但慢"的边缘全部误杀，整族候选被清空。
@@ -86,6 +103,10 @@ func (p *Prober) Probe(ctx context.Context, host string, ip net.IP, fam Family) 
 		} else {
 			res.Code = code
 			res.Verdict = rule.Classify(code)
+			if res.Verdict == VerdictAccept {
+				// 没有内容指纹的族（HEAD/POST）状态行通过即算坐实
+				res.Verified = len(rule.Needles) == 0 || containsAny(body, rule.Needles)
+			}
 		}
 	}
 	tlsConn.Close()
@@ -96,8 +117,12 @@ func (p *Prober) Probe(ctx context.Context, host string, ip net.IP, fam Family) 
 	return res
 }
 
-// httpCheck 在已握手的 TLS 连接上发一个最小 HTTP 请求，返回状态码。
-func httpCheck(c *tls.Conn, host string, rule Rule) (int, error) {
+// httpCheck 在已握手的 TLS 连接上发一个最小请求：读状态行，状态可接受时再读前 bodyCap 字节。
+//
+// 为什么不能只读状态行：200 只说明"对面愿意按 HTTP 应答"。假边缘、半死的 CDN 节点、
+// 被中间设备劫持的连接都能先给一个漂亮的状态行再断流。真读一段内容来核对，
+// 才是"这个 IP 现在确实能替我下载东西"。
+func httpCheck(c *tls.Conn, host string, rule Rule) (int, []byte, error) {
 	c.SetDeadline(time.Now().Add(httpTimeout))
 
 	path := rule.Path
@@ -108,15 +133,22 @@ func httpCheck(c *tls.Conn, host string, rule Rule) (int, error) {
 	if reqHost == "" {
 		reqHost = host
 	}
-	var sb strings.Builder
 	method := rule.Method
 	if method == "" {
 		method = "GET"
 	}
+
+	var sb strings.Builder
 	sb.WriteString(method + " " + path + " HTTP/1.1\r\n")
 	sb.WriteString("Host: " + reqHost + "\r\n")
-	sb.WriteString("User-Agent: FastGithub-Linux/1.0\r\n")
-	sb.WriteString("Accept: */*\r\n")
+	sb.WriteString("User-Agent: " + browserUA + "\r\n")
+	sb.WriteString("Accept: " + acceptHeader + "\r\n")
+	sb.WriteString("Accept-Language: " + acceptLanguage + "\r\n")
+	// 不压缩：读到的必须是可核对的明文
+	sb.WriteString("Accept-Encoding: identity\r\n")
+	if rule.Range != "" {
+		sb.WriteString("Range: " + rule.Range + "\r\n")
+	}
 	sb.WriteString("Connection: close\r\n")
 	if method == "POST" || method == "PUT" {
 		sb.WriteString("Content-Length: " + strconv.Itoa(len(rule.Body)) + "\r\n")
@@ -125,22 +157,76 @@ func httpCheck(c *tls.Conn, host string, rule Rule) (int, error) {
 	sb.WriteString(rule.Body)
 
 	if _, err := io.WriteString(c, sb.String()); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 
-	br := bufio.NewReader(io.LimitReader(c, 512))
+	// 用带缓冲的 reader：状态行之后还要继续读响应头和 body，从裸 conn 读会丢缓冲里的字节。
+	br := bufio.NewReaderSize(c, 4096)
 	line, err := br.ReadString('\n')
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	// 形如 "HTTP/1.1 200 OK"
+	if len(line) > 1024 {
+		return 0, nil, fmt.Errorf("status line too long: %d", len(line))
+	}
 	parts := strings.Fields(strings.TrimRight(line, "\r\n"))
 	if len(parts) < 2 || !strings.HasPrefix(parts[0], "HTTP/") {
-		return 0, fmt.Errorf("bad status line: %q", line)
+		return 0, nil, fmt.Errorf("bad status line: %q", line)
 	}
 	code, err := strconv.Atoi(parts[1])
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return code, nil
+
+	// 不需要内容、或状态已经明确不对：到此为止，不浪费带宽。
+	if len(rule.Needles) == 0 || rule.Classify(code) != VerdictAccept {
+		return code, nil, nil
+	}
+
+	// 跳过响应头（找到空行）
+	for i := 0; i < 256; i++ {
+		h, err := br.ReadString('\n')
+		if err != nil {
+			return code, nil, nil
+		}
+		if strings.TrimRight(h, "\r\n") == "" {
+			break
+		}
+	}
+
+	// 只读前 bodyCap 字节，读满即放手（服务端忽略 Range 时也不会拖全量）
+	c.SetReadDeadline(time.Now().Add(bodyReadMs))
+	buf := make([]byte, 512)
+	acc := make([]byte, 0, bodyCap)
+	for len(acc) < bodyCap {
+		want := bodyCap - len(acc)
+		if want > len(buf) {
+			want = len(buf)
+		}
+		n, err := br.Read(buf[:want])
+		if n > 0 {
+			acc = append(acc, buf[:n]...)
+		}
+		if err != nil {
+			break
+		}
+	}
+	return code, acc, nil
+}
+
+// containsAny 做大小写不敏感的子串匹配（chunked 传输下内容前会夹 chunk 长度行，用包含判断即可）。
+func containsAny(body []byte, needles []string) bool {
+	if len(body) == 0 || len(needles) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(body))
+	for _, n := range needles {
+		if n == "" {
+			continue
+		}
+		if strings.Contains(low, strings.ToLower(n)) {
+			return true
+		}
+	}
+	return false
 }

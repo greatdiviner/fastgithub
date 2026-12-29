@@ -39,6 +39,11 @@ type Rule struct {
 	Path   string
 	Body   string
 	Host   string // 空表示用被探测的域名
+	// Range 是请求带的 Range 头，用于"只下前几 KB"；空表示不带。
+	Range string
+	// Needles 是响应体必须命中的内容指纹（大小写不敏感）。
+	// 为空表示该族没有可比对的内容：状态行通过即视为坐实。
+	Needles []string
 	// Classify 把状态码映射成 Verdict。
 	Classify func(status int) Verdict
 }
@@ -49,7 +54,9 @@ func (r Rule) SkipHTTP() bool { return r.Path == "" }
 // 三端同一套判定标准，便于同一份文档解释。
 var Rules = map[Family]Rule{
 	FamilyWeb: {
-		Method: "GET", Path: "/",
+		// 首页只取前 2KB：既拿到首字节内容，又不会变成"下载整个首页"。
+		Method: "GET", Path: "/", Range: "bytes=0-2047",
+		Needles: []string{"<!DOCTYPE", "<html"},
 		Classify: func(code int) Verdict {
 			switch {
 			case code == 429:
@@ -62,7 +69,10 @@ var Rules = map[Family]Rule{
 		},
 	},
 	FamilyAPI: {
-		Method: "GET", Path: "/meta",
+		// /rate_limit 是 GitHub 官方唯一"不计入速率限制配额"的端点（未认证配额只有
+		// 60 次/小时，探测打在 /meta 上几分钟就会被 403 干净，表现是 API 族莫名 0 可用）。
+		Method: "GET", Path: "/rate_limit",
+		Needles: []string{"\"resources\""},
 		Classify: func(code int) Verdict {
 			if code == 200 || code == 429 {
 				return VerdictAccept
