@@ -594,6 +594,50 @@ public sealed class MainForm : Form
         // 拖动滚动条时鼠标事件落在滚动条上，TextBox 自身可能收不到 MouseUp，
         // 因此额外监听窗口的消息循环，滚动条一变就重新判定。
         _logBox.HandleCreated += (_, _) => UpdateLogFollow();
+
+        // 最小化→恢复、最大化↔还原、拖拽改尺寸都会让 TextBox 重新排版，滚动位置随之漂移；
+        // 与 Android 端 onResume 同一口径：回到可见状态就重新粘底。
+        Resize += OnFormResize;
+        _logBox.SizeChanged += (_, _) =>
+        {
+            if (WindowState == FormWindowState.Minimized) return;
+            if (_followLog) QueueScrollToBottom();
+        };
+    }
+
+    private bool _wasMinimized;
+    private bool _scrollPending;
+
+    private void OnFormResize(object sender, EventArgs e)
+    {
+        var minimized = WindowState == FormWindowState.Minimized;
+        var restored = _wasMinimized && !minimized;
+        _wasMinimized = minimized;
+        if (minimized) return;
+
+        // 从最小化回来时一律复位为跟随：后台期间的一次布局漂移
+        // （nPage 随尺寸变化）足以把跟随永久关掉，和 Android 侧是同一个坑。
+        if (restored) _followLog = true;
+        if (_followLog) QueueScrollToBottom();
+    }
+
+    /// <summary>
+    /// 滚到底，并在下一拍再补一次。
+    /// Resize 期间控件还没完成最终排版，单次 SB_BOTTOM 可能按旧高度算，
+    /// 补一帧后才是真正的底部。
+    /// </summary>
+    private void QueueScrollToBottom()
+    {
+        if (IsDisposed || !_logBox.IsHandleCreated) return;
+        ScrollLogToBottom();
+        if (_scrollPending) return;
+        _scrollPending = true;
+        BeginInvoke(new Action(() =>
+        {
+            _scrollPending = false;
+            if (IsDisposed || !_followLog) return;
+            ScrollLogToBottom();
+        }));
     }
 
     /// <summary>
@@ -643,7 +687,7 @@ public sealed class MainForm : Form
         try
         {
             _logBox.Text = _logWindow.VisibleText();
-            if (scrollToBottom) ScrollLogToBottom();
+            if (scrollToBottom) QueueScrollToBottom();
             else ScrollLogToTop();
         }
         finally
@@ -714,7 +758,7 @@ public sealed class MainForm : Form
             else
             {
                 _logBox.AppendText(line + Environment.NewLine);
-                if (_followLog) ScrollLogToBottom();
+                if (_followLog) QueueScrollToBottom();
             }
             UpdateLogStats();
         }
