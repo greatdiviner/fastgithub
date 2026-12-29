@@ -17,6 +17,7 @@ import com.fastgithub.android.core.AppState
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.dns.Accelerator
 import com.fastgithub.android.dns.DnsCodec
+import com.fastgithub.android.core.WarmScheduler
 import com.fastgithub.android.net.NetMonitor
 import com.fastgithub.android.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -128,23 +129,52 @@ class GithubVpnService : VpnService() {
             log = { AppState.log(it) },
         ).also { it.start() }
 
-        monitor = NetMonitor(this) {
-            AppState.log("网络变更")
-            upstream.refresh()
-            accelerator.onNetworkChanged()
-        }.also { it.start() }
+        // 让选路在 DoH 无结果时能用底层网络真实的系统解析器兜底。
+        accelerator.systemResolver = { h -> upstream.queryA(h) }
+        accelerator.publicResolver = { h -> upstream.queryPublicA(h) }
 
         AppState.accelerator = accelerator
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { s ->
             s.launch {
                 accelerator.syncMeta(force = true)
+                var nextWarmAt = 0L
+                var lastLoggedInterval = -1L
                 while (isActive) {
-                    runCatching { accelerator.refreshWarm() }
-                        .onFailure { AppState.log("预热异常：${it.message}") }
-                    delay(REFRESH_MS)
+                    val now = System.currentTimeMillis()
+                    val idle = accelerator.idleMs(now)
+                    val interval = WarmScheduler.intervalMs(idle)
+                    if (interval != lastLoggedInterval) {
+                        lastLoggedInterval = interval
+                        AppState.log(if (interval == WarmScheduler.ACTIVE_INTERVAL_MS)
+                            "预热节奏：60 秒一轮（检测到 GitHub 请求）"
+                        else
+                            "空闲 ${idle / 60_000} 分钟，预热间隔放宽到 ${WarmScheduler.describe(interval)}")
+                    }
+                    val due = accelerator.consumeWarmRequest() || now >= nextWarmAt
+                    if (due) {
+                        runCatching { accelerator.refreshWarm() }
+                            .onFailure { AppState.log("预热异常：${it.message}") }
+                        nextWarmAt = System.currentTimeMillis() + interval
+                    }
+                    // 1 秒粒度检查：空闲退避时几乎空转（一次时钟比较），
+                    // 但任何真实请求都能在 1 秒内把预热叫醒。
+                    delay(1000L)
                 }
             }
         }
+
+        // 换网（WiFi ↔ 蜂窝、换热点）后所有测速结论都作废：最优 IP 依附于当前出口。
+        // 正在用（3 分钟内有过查询）就立刻重测，换网后第一分钟体感最差；
+        // 后台空闲时只作废不烧流量，等下一个请求再叫醒预热循环。
+        monitor = NetMonitor(this) {
+            AppState.log("网络变更，作废旧选路")
+            upstream.refresh()
+            accelerator.onNetworkChanged()
+            // 有人正在用才立刻重测；后台空闲时换网只作废、不烧流量，等下一个请求再叫醒。
+            if (accelerator.idleMs() < WarmScheduler.ACTIVE_WINDOW_MS) {
+                scope?.launch { runCatching { accelerator.refreshWarm() } }
+            }
+        }.also { it.start() }
 
         AppState.setRunning(true)
         AppState.log("已启用：DNS 接管 $DNS_ADDR:53，其余流量直连")
@@ -188,6 +218,8 @@ class GithubVpnService : VpnService() {
         if (family == null || (!isA && !isAAAA)) {
             return upstream.forward(query)
         }
+        // 上层真的在问 GitHub：这就是预热该不该跑的判据
+        accelerator.noteDemand()
 
         // 加速域名只要 A：AAAA 回 NODATA，把客户端逼到 IPv4，
         // 避免它走 IPv6 绕过我们的选路（IPv6 路径我们既没测速也没有可用 IP 池）。
@@ -256,7 +288,6 @@ class GithubVpnService : VpnService() {
         private const val TTL_SEC = 60
         private const val MAX_ANSWERS = 2
         private const val DNS_BUDGET_MS = 900L
-        private const val REFRESH_MS = 60_000L
 
         fun start(ctx: Context) {
             val i = Intent(ctx, GithubVpnService::class.java).setAction(ACTION_START)
