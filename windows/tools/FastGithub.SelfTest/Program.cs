@@ -200,6 +200,68 @@ Check("端到端：非 GitHub 域名走 handler 的 null 分支（= 应交给上
     return Task.FromResult(Domains.FamilyOf(q.Name) == null);
 });
 
+Check("日志窗口：初始只渲染最近 N 行，更早的标记为隐藏", () =>
+{
+    var w = new LogWindow { AllMaxLines = 20000, ViewMaxLines = 8000, LoadPage = 100 };
+    w.Seed(Enumerable.Range(0, 5000).Select(i => "line " + i), initialView: 2000);
+    return Task.FromResult(
+        w.TotalLines == 5000
+        && w.VisibleCount == 2000
+        && w.HiddenCount == 3000
+        && w.Visible[0] == "line 3000"
+        && w.Visible[^1] == "line 4999");
+});
+
+Check("日志窗口：向上翻页每次一页，翻到最早后返回 0", () =>
+{
+    var w = new LogWindow { AllMaxLines = 20000, ViewMaxLines = 8000, LoadPage = 100 };
+    w.Seed(Enumerable.Range(0, 250).Select(i => "line " + i), initialView: 100);
+    var first = w.LoadOlder();
+    var second = w.LoadOlder();
+    var third = w.LoadOlder();
+    return Task.FromResult(
+        first == 100 && second == 50 && third == 0
+        && w.Visible[0] == "line 0"
+        && w.Visible.Count == 250);
+});
+
+Check("日志窗口：持续追加时窗口有界（不会被 1 万行撑爆控件）", () =>
+{
+    var w = new LogWindow { AllMaxLines = 20000, ViewMaxLines = 8000, LoadPage = 1000 };
+    w.Seed(Enumerable.Empty<string>(), initialView: 2000);
+    var rebuilds = 0;
+    for (var i = 0; i < 15000; i++)
+    {
+        if (w.Append("line " + i, follow: true)) rebuilds++;
+    }
+    return Task.FromResult(
+        w.VisibleCount <= 8000
+        && w.TotalLines == 15000
+        && w.Visible[^1] == "line 14999"
+        && rebuilds > 0);
+});
+
+Check("日志窗口：用户停在历史时暂不裁剪（避免视线被打断）", () =>
+{
+    var w = new LogWindow { AllMaxLines = 40000, ViewMaxLines = 1000, LoadPage = 100 };
+    w.Seed(Enumerable.Range(0, 1000).Select(i => "line " + i), initialView: 1000);
+    // 用户往上滚（视为停在历史）
+    for (var i = 0; i < 1500; i++) w.Append("new " + i, follow: false);
+    var grew = w.VisibleCount;                 // 预期：长到 2 倍上限才开始裁
+    return Task.FromResult(grew > 1000 && grew <= 2000);
+});
+
+Check("日志窗口：全量上限触发后索引仍然自洽", () =>
+{
+    var w = new LogWindow { AllMaxLines = 1000, ViewMaxLines = 400, LoadPage = 100 };
+    w.Seed(Enumerable.Empty<string>(), initialView: 400);
+    for (var i = 0; i < 5000; i++) w.Append("line " + i, follow: true);
+    var okIndex = w.ViewStart >= 0 && w.ViewStart <= w.TotalLines;
+    var okTail = w.Visible[^1] == "line 4999";
+    var n = w.LoadOlder();
+    return Task.FromResult(okIndex && okTail && w.TotalLines == 1000 && n >= 0 && w.ViewStart >= 0);
+});
+
 Console.WriteLine();
 Console.WriteLine(failed == 0 ? "全部通过。" : $"{failed} 项失败。");
 return failed == 0 ? 0 : 1;
