@@ -16,6 +16,12 @@ public sealed class Accelerator : IDisposable
     private const int RetryTtlMs = 30_000;
     private const long BlacklistMs = 15L * 60 * 1000;
 
+    /// <summary>定量测速只对握手最快的这几个做：并发测速会互相抢带宽，12 个一起测等于测出“分配后的份额”。</summary>
+    private const int RateCandidates = 4;
+
+    /// <summary>测速字节数：32KB 足够跨过 TCP 慢启动，再大就变成替用户预下载了。</summary>
+    private const int RateProbeBytes = 32 * 1024;
+
     private sealed record Entry(List<string> Ips, long At, int TtlMs);
 
     private readonly DohClient _doh = new();
@@ -99,9 +105,20 @@ public sealed class Accelerator : IDisposable
         }
 
         var results = await ProbeAllAsync(host, usable, family, ct);
-        // 排序仍以 tcp+tls 的握手耗时为准：内容校验只是"坐实可用"，不是"更快"。
-        // 把 verified 前置会让一个刚能读通但慢 300ms 的边缘压过明显更快的候选，得不偿失。
-        var ranked = results.OrderBy(r => r.ScoreMs).Select(r => r.Ip).ToList();
+
+        // 握手快 ≠ 下载快：跨洲低 RTT 的边缘可能是拥挤的小水管，反过来也成立。
+        // 所以对握手最快的几个候选再跑一轮定量下载，用实测吞吐重排。
+        await MeasureRateAsync(host, results, family);
+
+        // 排序优先级：内容坐实 > 实测吞吐 > 握手时延。
+        // 之前“不把 verified 前置”的结论在这里被推翻是有条件的：那时手里只有握手数据，
+        // 前置会让慢 300ms 的边缘压过明显更快的；现在有实测吞吐，真能下载且真快的就该排第一。
+        var ranked = results
+            .OrderByDescending(r => r.Verified)
+            .ThenByDescending(r => r.RateKbps)
+            .ThenBy(r => r.ScoreMs)
+            .Select(r => r.Ip)
+            .ToList();
 
         // 全部探测失败时退回未测速的 DoH 结果：宁可慢，也不要让用户完全打不开。
         var chosen = ranked.Count > 0 ? ranked : fromDoh;
@@ -109,7 +126,9 @@ public sealed class Accelerator : IDisposable
         {
             _cache[host] = new Entry(chosen, Now, results.Count == 0 ? RetryTtlMs : TtlMs);
             var confirmed = results.Count(r => r.Verified);
-            _log($"{host} → {string.Join("/", chosen.Take(3))}  [{results.Count}/{usable.Count} 可用，内容确认 {confirmed}]");
+            var best = results.Where(r => r.RateKbps > 0).OrderByDescending(r => r.RateKbps).FirstOrDefault();
+            var rateText = best == null ? "未测速" : $"最快 {best.RateKbps} kbps";
+            _log($"{host} → {string.Join("/", chosen.Take(3))}  [{results.Count}/{usable.Count} 可用，内容确认 {confirmed}，{rateText}]");
         }
         else
         {
@@ -137,6 +156,46 @@ public sealed class Accelerator : IDisposable
 
         var all = await Task.WhenAll(tasks);
         return all.Where(r => r != null).Select(r => r!).ToList();
+    }
+
+    /// <summary>
+    /// 对握手最快的几个候选做一次定量下载测速，把实测吞吐写回结果。
+    /// 只挑 RateCandidates 个、小并发跑：并发测速会互相抢带宽，全体一起测毫无意义。
+    /// 测速失败（null）不淘汰该 IP——它的握手是通的，只是这一轮没测出速率。
+    /// </summary>
+    private async Task MeasureRateAsync(string host, List<ProbeResult> results, Family family)
+    {
+        if (results.Count < 2) return; // 只有一个候选时排序没有意义，省掉这一轮流量
+
+        // 测速用独立预算，不跟着 DNS 应答预算（900ms）一起被取消：
+        // 那点时间连 TCP+TLS 都紧张，再加 4 个 32KB 下载必然超时。
+        // 超预算时 DNS 先按握手顺序应答，60 秒预热循环会在后台把顺序修正过来。
+        using var cts = new CancellationTokenSource(2500);
+        var ct = cts.Token;
+
+        var top = results.OrderBy(r => r.ScoreMs).Take(RateCandidates).ToList();
+        var measured = await Task.WhenAll(top.Select(async old =>
+        {
+            await _probeGate.WaitAsync(ct);
+            try
+            {
+                var again = await _prober.ProbeAsync(host, old.Ip, family, rateBytes: RateProbeBytes, ct: ct);
+                return (Old: old, Again: again);
+            }
+            finally
+            {
+                _probeGate.Release();
+            }
+        }));
+
+        foreach (var (old, again) in measured)
+        {
+            if (again == null) continue;
+            // 别把已经坐实的降级成没坐实（测速轮可能因为读得快、没读够而没拿到指纹）
+            if (!again.Verified && old.Verified) continue;
+            var idx = results.IndexOf(old);
+            if (idx >= 0) results[idx] = again;
+        }
     }
 
     /// <summary>预热循环：同步官方网段（内部 6h 节流）+ 强制刷新热点域名。</summary>
