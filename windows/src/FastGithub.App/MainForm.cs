@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.Net;
+using System.Runtime.InteropServices;
 using System.Net.Sockets;
 using FastGithub.App.Windows;
 using FastGithub.Core;
@@ -42,6 +43,26 @@ public sealed class MainForm : Form
     private CancellationTokenSource _warmCts;
     private volatile bool _running;
     private bool _busy;
+
+    /// <summary>
+    /// 日志是否"粘底跟随最新"。规则与终端一致：默认跟随；用户手动滚动后，
+    /// 若下方还有未读内容则暂停；滚回底部恢复。
+    /// </summary>
+    private bool _followLog = true;
+
+    /// <summary>日志窗口：全量数据 + 可见区间，逻辑见 Core.LogWindow。</summary>
+    private readonly LogWindow _logWindow = new()
+    {
+        AllMaxLines = 20000,
+        ViewMaxLines = 8000,
+        LoadPage = 1000,
+    };
+
+    /// <summary>正在重建视图，期间忽略滚动事件（否则会被当成用户操作）。</summary>
+    private bool _rebuildingLog;
+
+    /// <summary>启动时先渲染最近这些行，其余按需加载。</summary>
+    private const int InitialViewLines = 2000;
 
     public MainForm()
     {
@@ -140,6 +161,8 @@ public sealed class MainForm : Form
         Controls.Add(_stats);
         Controls.Add(_logBox);
 
+        HookLogScroll();
+
         _statsTimer.Interval = 1000;
         _statsTimer.Tick += (_, _) => UpdateStats();
     }
@@ -163,7 +186,8 @@ public sealed class MainForm : Form
     private void OnFormLoad(object sender, EventArgs e)
     {
         AppLog.Appended += OnLogAppended;
-        _logBox.Text = AppLog.Dump();
+        _logWindow.Seed(AppLog.Snapshot(), InitialViewLines);
+        RebuildLogView(scrollToBottom: true);
 
         Log("应用启动");
         Log($"日志文件：{AppLog.FilePath}");
@@ -527,6 +551,151 @@ public sealed class MainForm : Form
 
     private void Log(string message) => AppLog.Write(message);
 
+    // ---------------------------------------------------------------- 日志滚动
+
+    private const int WM_VSCROLL = 0x0115;
+    private const int SB_VERT = 1;
+    private const int SB_TOP = 6;
+    private const int SB_BOTTOM = 7;
+    private const int EM_LINESCROLL = 0x00B6;
+    private const uint SIF_ALL = 0x17; // RANGE|PAGE|POS|TRACKPOS
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SCROLLINFO
+    {
+        public uint cbSize;
+        public uint fMask;
+        public int nMin;
+        public int nMax;
+        public uint nPage;
+        public int nPos;
+        public int nTrackPos;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetScrollInfo(IntPtr hWnd, int nBar, ref SCROLLINFO info);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    private void HookLogScroll()
+    {
+        _logBox.MouseWheel += (_, _) => UpdateLogFollow();
+        _logBox.MouseUp += (_, _) => UpdateLogFollow();
+        _logBox.KeyUp += (_, e) =>
+        {
+            if (e.KeyCode is Keys.Up or Keys.Down or Keys.PageUp or Keys.PageDown
+                or Keys.Home or Keys.End)
+            {
+                UpdateLogFollow();
+            }
+        };
+
+        // 拖动滚动条时鼠标事件落在滚动条上，TextBox 自身可能收不到 MouseUp，
+        // 因此额外监听窗口的消息循环，滚动条一变就重新判定。
+        _logBox.HandleCreated += (_, _) => UpdateLogFollow();
+    }
+
+    /// <summary>
+    /// 滚动发生在事件之后才生效，所以延后一拍再判定，否则读到的是旧位置。
+    /// </summary>
+    private void UpdateLogFollow()
+    {
+        if (IsDisposed || _rebuildingLog) return;
+        BeginInvoke(new Action(() =>
+        {
+            if (IsDisposed || _rebuildingLog) return;
+            _followLog = IsLogAtBottom();
+            if (IsLogAtTop()) LoadOlderLogs();
+        }));
+    }
+
+    private bool IsLogAtTop()
+    {
+        var info = new SCROLLINFO
+        {
+            cbSize = (uint)Marshal.SizeOf<SCROLLINFO>(),
+            fMask = SIF_ALL,
+        };
+        if (!GetScrollInfo(_logBox.Handle, SB_VERT, ref info)) return false;
+        return info.nPos <= 0;
+    }
+
+    /// <summary>
+    /// 向上滚到顶时，从完整日志里再取一段更早的行插入视图，
+    /// 然后把视口滚回原来那一行，保证用户"继续往上读"而不是被瞬移。
+    /// </summary>
+    private void LoadOlderLogs()
+    {
+        var n = _logWindow.LoadOlder();
+        if (n == 0) return;
+        RebuildLogView(scrollToBottom: false);
+        // 新内容插在前部，原视口内容整体下移 n 行，向下滚回 n 行即可复原
+        SendMessage(_logBox.Handle, EM_LINESCROLL, IntPtr.Zero, (IntPtr)n);
+        UpdateLogStats();
+    }
+
+    /// <summary>用当前窗口重建文本（加载更早日志、裁剪时才调用，不是每条都重建）。</summary>
+    private void RebuildLogView(bool scrollToBottom)
+    {
+        if (!_logBox.IsHandleCreated) return;
+        _rebuildingLog = true;
+        try
+        {
+            _logBox.Text = _logWindow.VisibleText();
+            if (scrollToBottom) ScrollLogToBottom();
+            else ScrollLogToTop();
+        }
+        finally
+        {
+            _rebuildingLog = false;
+        }
+    }
+
+    private void ScrollLogToTop()
+    {
+        SendMessage(_logBox.Handle, WM_VSCROLL, (IntPtr)SB_TOP, IntPtr.Zero);
+    }
+
+    private void UpdateLogStats()
+    {
+        var shown = _logWindow.VisibleCount;
+        var hidden = _logWindow.HiddenCount;
+        _stats.Text = hidden > 0
+            ? $"显示最近 {shown} 行，上方另有 {hidden} 行（滚到顶部自动加载）"
+            : $"共 {shown} 行";
+    }
+
+    /// <summary>
+    /// 判断日志框是否停在底部。用 GetScrollInfo 而不是比较 SelectionStart：
+    /// 后者在只读、未聚焦、且内容是程序追加的情况下并不可靠。
+    /// </summary>
+    private bool IsLogAtBottom()
+    {
+        var info = new SCROLLINFO
+        {
+            cbSize = (uint)Marshal.SizeOf<SCROLLINFO>(),
+            fMask = SIF_ALL,
+        };
+        if (!GetScrollInfo(_logBox.Handle, SB_VERT, ref info))
+        {
+            // 没有滚动条 = 内容没超出一屏 = 天然在底部
+            return true;
+        }
+        // nMax 是"最大可滚动位置 + 1"，nPage 是可见行数
+        return info.nPos >= info.nMax - (int)info.nPage - 1;
+    }
+
+    /// <summary>
+    /// 滚到最新一行。直接发 Win32 消息：TextBox.ScrollToCaret 依赖焦点与选择位置，
+    /// 在只读、无焦点的日志框里表现不稳定。
+    /// </summary>
+    private void ScrollLogToBottom()
+    {
+        if (!_logBox.IsHandleCreated) return;
+        SendMessage(_logBox.Handle, WM_VSCROLL, (IntPtr)SB_BOTTOM, IntPtr.Zero);
+    }
+
     private void OnLogAppended(string line)
     {
         if (IsDisposed) return;
@@ -537,12 +706,17 @@ public sealed class MainForm : Form
                 BeginInvoke(new Action<string>(OnLogAppended), line);
                 return;
             }
-            if (_logBox.Lines.Length > 900)
+            // 需要重建说明窗口被裁剪了；否则直接增量追加，避免每次重排全文。
+            if (_logWindow.Append(line, _followLog))
             {
-                _logBox.Text = string.Join(Environment.NewLine,
-                    _logBox.Lines.Skip(_logBox.Lines.Length - 600));
+                RebuildLogView(scrollToBottom: _followLog);
             }
-            _logBox.AppendText(line + Environment.NewLine);
+            else
+            {
+                _logBox.AppendText(line + Environment.NewLine);
+                if (_followLog) ScrollLogToBottom();
+            }
+            UpdateLogStats();
         }
         catch
         {
