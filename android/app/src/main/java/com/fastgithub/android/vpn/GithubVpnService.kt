@@ -1,0 +1,271 @@
+package com.fastgithub.android.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.core.content.ContextCompat
+import com.fastgithub.android.R
+import com.fastgithub.android.core.AppState
+import com.fastgithub.android.core.Domains
+import com.fastgithub.android.dns.Accelerator
+import com.fastgithub.android.dns.DnsCodec
+import com.fastgithub.android.net.NetMonitor
+import com.fastgithub.android.ui.MainActivity
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.net.InetAddress
+import java.util.Locale
+
+/**
+ * 只接管 DNS 的 VpnService。
+ *
+ * 路由表里只有一条 /32：10.111.111.1。所有应用把 DNS 请求发给它，
+ * 其余流量完全不经 tun —— 因此功耗、吞吐、MTU 都不受影响。
+ *
+ * 为什么不改 TLS：证书校验绑定的是域名，不是 IP。把域名解析到"能完成 TLS 握手的
+ * 可用 IP"，浏览器自然就连通了，不需要中间人、不需要装 CA。
+ */
+class GithubVpnService : VpnService() {
+
+    private lateinit var accelerator: Accelerator
+    private lateinit var upstream: UpstreamDns
+
+    private var monitor: NetMonitor? = null
+    private var scope: CoroutineScope? = null
+    private var tun: ParcelFileDescriptor? = null
+    private var dns: TunDnsServer? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        accelerator = Accelerator { AppState.log(it) }
+        upstream = UpstreamDns(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                AppState.log("收到停止指令")
+                teardown()
+                return START_NOT_STICKY
+            }
+
+            else -> if (tun == null) startTunnel()
+        }
+        return START_STICKY
+    }
+
+    override fun onRevoke() {
+        AppState.log("系统撤回了 VPN 授权（可能被其它 VPN 抢占）")
+        teardown()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        teardown()
+        super.onDestroy()
+    }
+
+    // ------------------------------------------------------------------ 启动
+
+    private fun startTunnel() {
+        upstream.refresh()
+        AppState.log("上游 DNS：${upstream.current().joinToString(",").ifEmpty { "未探测到" }}")
+
+        createChannel()
+        val notif = buildNotification()
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+
+        val builder = Builder()
+            .setSession(getString(R.string.app_name))
+            .setMtu(MTU)
+            .addAddress(TUN_ADDR, 32)
+            .addDnsServer(DNS_ADDR)
+            .addRoute(DNS_ADDR, 32)
+
+        // 关键：把自己排除在 VPN 之外。否则本应用的 DoH 请求会打回自己的 tun，
+        // 形成"解析 DoH 端点 → 需要先解析 DoH 端点"的死循环。
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (e: Exception) {
+            AppState.log("排除自身失败：${e.message}")
+        }
+
+        val pfd = try {
+            builder.establish()
+        } catch (e: Exception) {
+            AppState.log("establish 异常：${e.message}")
+            null
+        }
+        if (pfd == null) {
+            AppState.log("establish() 返回 null：授权被拒或已被其它 VPN 占用")
+            teardown()
+            return
+        }
+
+        tun = pfd
+        dns = TunDnsServer(
+            pfd = pfd,
+            dnsAddr = InetAddress.getByName(DNS_ADDR),
+            handler = ::handleDnsQuery,
+            log = { AppState.log(it) },
+        ).also { it.start() }
+
+        monitor = NetMonitor(this) {
+            AppState.log("网络变更")
+            upstream.refresh()
+            accelerator.onNetworkChanged()
+        }.also { it.start() }
+
+        AppState.accelerator = accelerator
+        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { s ->
+            s.launch {
+                accelerator.syncMeta(force = true)
+                while (isActive) {
+                    runCatching { accelerator.refreshWarm() }
+                        .onFailure { AppState.log("预热异常：${it.message}") }
+                    delay(REFRESH_MS)
+                }
+            }
+        }
+
+        AppState.setRunning(true)
+        AppState.log("已启用：DNS 接管 $DNS_ADDR:53，其余流量直连")
+    }
+
+    // ------------------------------------------------------------------ 停止
+
+    private fun teardown() {
+        scope?.cancel()
+        scope = null
+        monitor?.stop()
+        monitor = null
+        dns?.stop()
+        dns = null
+        runCatching { tun?.close() }
+        tun = null
+        AppState.accelerator = null
+        if (AppState.running.value) AppState.log("已停止")
+        AppState.setRunning(false)
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    // -------------------------------------------------------------- DNS 处理
+
+    /**
+     * 在 dns-worker 线程执行。返回 null 表示"丢弃"（客户端自己会重试）。
+     */
+    private fun handleDnsQuery(query: ByteArray): ByteArray? {
+        val q = try {
+            DnsCodec.parseQuery(query, 0, query.size)
+        } catch (e: Exception) {
+            return null
+        }
+        val host = q.name.trimEnd('.').lowercase(Locale.ROOT)
+        val family = Domains.familyOf(host)
+
+        // 非加速域名，或加速域名但问的不是 A/AAAA（如 TXT、HTTPS RR）：原样透传。
+        val isA = q.qtype == DnsCodec.TYPE_A
+        val isAAAA = q.qtype == DnsCodec.TYPE_AAAA
+        if (family == null || (!isA && !isAAAA)) {
+            return upstream.forward(query)
+        }
+
+        // 加速域名只要 A：AAAA 回 NODATA，把客户端逼到 IPv4，
+        // 避免它走 IPv6 绕过我们的选路（IPv6 路径我们既没测速也没有可用 IP 池）。
+        if (isAAAA) {
+            return DnsCodec.buildResponse(q, emptyList(), ttl = TTL_SEC)
+        }
+
+        val ips = runBlocking { accelerator.resolveWithin(host, DNS_BUDGET_MS) }
+        if (ips.isEmpty()) {
+            AppState.log("$host 暂无可用 IP，回退上游")
+            return upstream.forward(query)
+        }
+
+        val bytes = ips.take(MAX_ANSWERS).mapNotNull { DnsCodec.ipToBytes(it) }
+        if (bytes.isEmpty()) return upstream.forward(query)
+        return DnsCodec.buildResponse(q, bytes, ttl = TTL_SEC)
+    }
+
+    // ------------------------------------------------------------ 通知与渠道
+
+    /** 通知渠道只有 API 26+ 才有；24/25 直接沿用旧式通知。 */
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT < 26) return
+        val nm = getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(CH_ID) != null) return
+        nm.createNotificationChannel(
+            NotificationChannel(
+                CH_ID,
+                getString(R.string.notif_channel),
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply { setShowBadge(false) }
+        )
+    }
+
+    private fun buildNotification(): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val builder = if (Build.VERSION.SDK_INT >= 26) {
+            Notification.Builder(this, CH_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
+            .setContentTitle(getString(R.string.notif_title))
+            .setContentText(getString(R.string.notif_text))
+            .setSmallIcon(R.drawable.ic_notification)
+            .setOngoing(true)
+            .setContentIntent(open)
+            .build()
+    }
+
+    companion object {
+        const val DNS_ADDR = "10.111.111.1"
+        const val TUN_ADDR = "10.111.111.2"
+
+        private const val ACTION_START = "com.fastgithub.android.START"
+        private const val ACTION_STOP = "com.fastgithub.android.STOP"
+        private const val CH_ID = "fg"
+        private const val NOTIF_ID = 1001
+
+        private const val MTU = 1500
+        private const val TTL_SEC = 60
+        private const val MAX_ANSWERS = 2
+        private const val DNS_BUDGET_MS = 900L
+        private const val REFRESH_MS = 60_000L
+
+        fun start(ctx: Context) {
+            val i = Intent(ctx, GithubVpnService::class.java).setAction(ACTION_START)
+            ContextCompat.startForegroundService(ctx, i)
+        }
+
+        fun stop(ctx: Context) {
+            val i = Intent(ctx, GithubVpnService::class.java).setAction(ACTION_STOP)
+            ctx.startService(i)
+        }
+    }
+}
