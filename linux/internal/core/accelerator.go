@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sort"
 	"sync"
@@ -46,6 +47,12 @@ const (
 	blacklistTTL  = 15 * time.Minute
 	// DNS 线程预算：必须显著小于客户端常见的 5s 重试间隔。
 	defaultBudget = 900 * time.Millisecond
+
+	// 定量测速只对握手最快的这几个做：并发测速会互相抢带宽，
+	// 12 个一起测出来的只是"分配后的份额"，不是各自的真实链路能力。
+	rateCandidates = 4
+	// 测速字节数：32KB 足够跨过 TCP 慢启动，再大就成了替用户预下载。
+	rateProbeBytes = 32 * 1024
 )
 
 func NewAccelerator(log *Logger, bypass *Bypass, pool *IpPool) *Accelerator {
@@ -159,7 +166,29 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 	}
 
 	results := a.probeAll(ctx, host, usable, fam)
-	sort.Slice(results, func(i, j int) bool { return results[i].ScoreMs < results[j].ScoreMs })
+
+	// 握手快 ≠ 下载快：跨洲低 RTT 的边缘可能是拥挤的小水管，反过来也成立。
+	// 所以对握手最快的几个候选再跑一轮定量下载，用实测吞吐重排。
+	// 这一轮用独立预算（2.5s），不跟着 DNS 应答预算一起被取消：
+	// 900ms 连握手都紧张，再加 4 个 32KB 下载必然超时。超预算时 DNS 先按握手顺序应答，
+	// 60 秒预热循环会在后台把顺序修正过来。
+	rctx, rcancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	a.measureRate(rctx, host, results, fam)
+	rcancel()
+
+	// 排序优先级：内容坐实 > 实测吞吐 > 握手时延。
+	// 之前"只按握手排"的结论在这里被推翻是有条件的：那时手里没有吞吐数据，
+	// 现在有——真能下载且真快的，就该排第一。
+	sort.Slice(results, func(i, j int) bool {
+		ia, ib := results[i], results[j]
+		if ia.Verified != ib.Verified {
+			return ia.Verified
+		}
+		if ia.RateKbps != ib.RateKbps {
+			return ia.RateKbps > ib.RateKbps
+		}
+		return ia.ScoreMs < ib.ScoreMs
+	})
 
 	chosen := make([]net.IP, 0, len(results))
 	for _, r := range results {
@@ -174,19 +203,77 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 
 	if len(chosen) > 0 {
 		a.store(host, chosen, ttl)
-		// 排序仍以 tcp+tls 为准：内容校验是"坐实可用",不是"更快"。
-		// 但要把坐实数量打进日志，否则用户看到 5 个 IP 也不知道哪个真下载过首页。
+		// 日志里带上坐实数量和最高实测速率：否则用户看到 5 个 IP 也不知道
+		// 哪个真下载过首页、哪个真快。
 		confirmed := 0
 		for _, r := range results {
 			if r.Verified {
 				confirmed++
 			}
 		}
-		a.log.Infof("%s → %s  [%d/%d 可用，内容确认 %d]", host, joinIPs(chosen, 3), len(results), len(usable), confirmed)
+		best := 0
+		for _, r := range results {
+			if r.RateKbps > best {
+				best = r.RateKbps
+			}
+		}
+		rateText := "未测速"
+		if best > 0 {
+			rateText = fmt.Sprintf("最快 %d kbps", best)
+		}
+		a.log.Infof("%s → %s  [%d/%d 可用，内容确认 %d，%s]", host, joinIPs(chosen, 3), len(results), len(usable), confirmed, rateText)
 	} else {
 		a.log.Warnf("%s 无可用候选（DoH 与种子池均失败）", host)
 	}
 	return chosen
+}
+
+// measureRate 对握手最快的几个候选做一次定量下载测速，把实测吞吐写回结果。
+// 测速失败（nil）不淘汰该 IP——它握手是通的，只是这一轮没测出速率。
+func (a *Accelerator) measureRate(ctx context.Context, host string, results []*Result, fam Family) {
+	if len(results) < 2 {
+		return // 只有一个候选时排序没有意义，省掉这一轮流量
+	}
+
+	top := make([]*Result, len(results))
+	copy(top, results)
+	sort.Slice(top, func(i, j int) bool { return top[i].ScoreMs < top[j].ScoreMs })
+	if len(top) > rateCandidates {
+		top = top[:rateCandidates]
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, old := range top {
+		old := old
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case a.probeSem <- struct{}{}:
+				defer func() { <-a.probeSem }()
+			case <-ctx.Done():
+				return
+			}
+			again := a.prober.ProbeRate(ctx, host, old.IP, fam, rateProbeBytes)
+			if again == nil {
+				return
+			}
+			// 别把已经坐实的降级成没坐实（测速轮可能读得快、没读够而没拿到指纹）
+			if !again.Verified && old.Verified {
+				return
+			}
+			mu.Lock()
+			for i, r := range results {
+				if r == old {
+					results[i] = again
+					break
+				}
+			}
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
 }
 
 func (a *Accelerator) probeAll(ctx context.Context, host string, ips []net.IP, fam Family) []*Result {
