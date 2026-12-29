@@ -7,20 +7,49 @@ package com.fastgithub.android.core
  * 因此候选池、探测缓存、假边缘拉黑都必须按族隔离，不能跨族复用。
  */
 enum class Family(val label: String, val rule: HttpRule?) {
-    /** 主站与网页族：GET / 期望 2xx/3xx/429 */
-    WEB("web", HttpRule("GET", "/") { it in 200..399 || it == 429 }),
+    /**
+     * 主站与网页族：GET / 只取前 2KB，期望 2xx/3xx/429，并且响应体要像首页。
+     */
+    WEB(
+        "web",
+        HttpRule(
+            method = "GET",
+            path = "/",
+            accept = { it in 200..399 || it == 429 },
+            range = "bytes=0-2047",
+            needles = listOf("<!DOCTYPE", "<html"),
+        )
+    ),
 
-    /** API：GET /meta 期望 2xx/429（避免错误边缘把 /meta 301 到主站） */
-    API("api", HttpRule("GET", "/meta") { it == 200 || it == 429 }),
+    /**
+     * API：GET /rate_limit。
+     *
+     * 换掉原来的 /meta 不是为了换路径，而是为了不消耗速率配额：
+     * /rate_limit 是 GitHub 官方唯一"不计入限制"的端点，而未认证配额只有 60 次/小时，
+     * 探测打在 /meta 上几分钟就会被 403 干净（表现就是 API 族莫名 0 个可用、退回 DoH）。
+     */
+    API(
+        "api",
+        HttpRule(
+            method = "GET",
+            path = "/rate_limit",
+            accept = { it == 200 || it == 429 },
+            needles = listOf("\"resources\""),
+        )
+    ),
 
     /** 源码归档：用真实归档路径 HEAD，仅 200/429 视为正常，301/302/404 都是假边缘 */
     CODELOAD(
         "codeload",
-        HttpRule("HEAD", "/octocat/Hello-World/zip/refs/heads/master") { it == 200 || it == 429 }
+        HttpRule(
+            method = "HEAD",
+            path = "/octocat/Hello-World/zip/refs/heads/master",
+            accept = { it == 200 || it == 429 },
+        )
     ),
 
     /** 上传：POST / 返回 301 或 5xx 视为假边缘 */
-    UPLOADS("uploads", HttpRule("POST", "/") { !(it == 301 || it >= 500) }),
+    UPLOADS("uploads", HttpRule(method = "POST", path = "/", accept = { !(it == 301 || it >= 500) })),
 
     /** 用户内容 / 头像 / camo：只做 TLS 校验，不因根路径状态码误杀 */
     RAW("raw", null),
@@ -32,11 +61,19 @@ enum class Family(val label: String, val rule: HttpRule?) {
     PAGES("pages", null),
 }
 
-/** 族级 HTTP 响应层校验规则。 */
+/**
+ * 族级 HTTP 响应层校验规则。
+ *
+ * @param range 请求带的 Range 头，用于"只下前几 KB"；null 表示不带。
+ * @param needles 响应体必须命中的内容指纹（大小写不敏感）。
+ *                为空表示该族没有可比对的内容：状态行通过即视为坐实。
+ */
 class HttpRule(
     val method: String,
     val path: String,
     val accept: (Int) -> Boolean,
+    val range: String? = null,
+    val needles: List<String> = emptyList(),
 )
 
 object Domains {
