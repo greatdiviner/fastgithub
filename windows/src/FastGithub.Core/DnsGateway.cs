@@ -52,6 +52,9 @@ public sealed class DnsGateway
             return DnsCodec.BuildResponse(query, Array.Empty<byte[]>(), 60);
         }
 
+        // 上层真的在问 GitHub：这就是预热该不该跑的判据
+        _accelerator?.NoteDemand();
+
         var ips = _accelerator == null
             ? new List<string>()
             : await _accelerator.ResolveWithinAsync(host, 1200);
