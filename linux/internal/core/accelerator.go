@@ -14,6 +14,11 @@ import (
 // 缓存策略与另两版一致：命中即返回；未命中做一次完整选路。TTL 内不重复探测，
 // 由 60 秒预热循环负责"快到期"的域名，因此真实查询几乎总是命中缓存。
 type Accelerator struct {
+	// 最近一次"上层真的来问 GitHub 域名"的时刻；预热节奏只看它。
+	lastDemandAt time.Time
+	demandMu     sync.Mutex
+	warmRequest  bool
+
 	log    *Logger
 	bypass *Bypass
 	doh    *DohClient
@@ -30,6 +35,37 @@ type Accelerator struct {
 	probeSem chan struct{}
 	// singleflight 的互斥表本身也需要一把锁
 	locksMu sync.Mutex
+}
+
+// NoteDemand 上层来查加速域名时调用（每次 DNS 查询，不是预热自己）。
+func (a *Accelerator) NoteDemand() {
+	now := time.Now()
+	a.demandMu.Lock()
+	prev := a.lastDemandAt
+	a.lastDemandAt = now
+	if now.Sub(prev) >= activeWindow {
+		// 从空闲被唤醒：用户又开始用了，立刻补一轮，别等退避间隔到点
+		a.warmRequest = true
+	}
+	a.demandMu.Unlock()
+}
+
+// IdleMs 距上次真实查询过了多久。
+func (a *Accelerator) Idle() time.Duration {
+	a.demandMu.Lock()
+	defer a.demandMu.Unlock()
+	return time.Since(a.lastDemandAt)
+}
+
+// ConsumeWarmRequest 取出并清除"需要立刻预热"的标志。
+func (a *Accelerator) ConsumeWarmRequest() bool {
+	a.demandMu.Lock()
+	defer a.demandMu.Unlock()
+	if !a.warmRequest {
+		return false
+	}
+	a.warmRequest = false
+	return true
 }
 
 type entry struct {
@@ -57,16 +93,18 @@ const (
 
 func NewAccelerator(log *Logger, bypass *Bypass, pool *IpPool) *Accelerator {
 	return &Accelerator{
-		log:       log,
-		bypass:    bypass,
-		doh:       NewDohClient(bypass),
-		prober:    NewProber(),
-		meta:      NewGithubMeta(bypass),
-		pool:      pool,
-		cache:     make(map[string]*entry, 128),
-		locks:     make(map[string]*sync.Mutex, 32),
-		blacklist: make(map[string]time.Time, 64),
-		probeSem:  make(chan struct{}, probeParallel),
+		lastDemandAt: time.Now(),
+		warmRequest:  true,
+		log:          log,
+		bypass:       bypass,
+		doh:          NewDohClient(bypass),
+		prober:       NewProber(),
+		meta:         NewGithubMeta(bypass),
+		pool:         pool,
+		cache:        make(map[string]*entry, 128),
+		locks:        make(map[string]*sync.Mutex, 32),
+		blacklist:    make(map[string]time.Time, 64),
+		probeSem:     make(chan struct{}, probeParallel),
 	}
 }
 
