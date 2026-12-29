@@ -34,7 +34,6 @@ const (
 	answerTTL     = 60 // DNS 应答 TTL（秒），与内部缓存对齐
 	dnsBudget     = 900 * time.Millisecond
 	maxAnswers    = 2
-	refreshEvery  = 60 * time.Second
 	upstreamWait  = 2 * time.Second
 )
 
@@ -148,8 +147,12 @@ func runForeground(o runOptions) int {
 
 	// ---- 5. 网络变化监听
 	watcher := system.NewNetWatcher(10*time.Second, func() {
-		log.Infof("检测到默认路由变化")
+		log.Infof("检测到默认路由变化，作废旧选路")
 		accel.OnNetworkChanged()
+		// 有人正在用才立刻重测；空闲时换网只作废、不烧流量，等下一个请求再叫醒。
+		if accel.Idle() < core.ActiveWindow() {
+			go accel.RefreshWarm()
+		}
 		// 换网后上游 DNS 也可能变（家用路由器换了一个）。从备份的原始配置重读。
 		if servers := st.UpstreamCandidates(); len(servers) > 0 {
 			bypass.SetServers(servers)
@@ -165,7 +168,11 @@ func runForeground(o runOptions) int {
 		sig := <-sigCh
 		if sig == syscall.SIGHUP {
 			log.Infof("收到 SIGHUP：重新测速")
-			go accel.OnNetworkChanged()
+			accel.NoteDemand()
+			go func() {
+				accel.OnNetworkChanged()
+				accel.RefreshWarm()
+			}()
 			continue
 		}
 		log.Infof("收到 %v，正在退出", sig)
@@ -229,6 +236,8 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 			return core.BuildResponse(q, nil, answerTTL, 0)
 		}
 
+		// 上层真的在问 GitHub：这就是预热该不该跑的判据
+		accel.NoteDemand()
 		ips := accel.ResolveWithin(host, dnsBudget)
 		if len(ips) == 0 {
 			log.Warnf("%s 暂无可用 IP，回退上游", host)
@@ -247,15 +256,31 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 
 func warmLoop(log *core.Logger, accel *core.Accelerator, stop <-chan struct{}) {
 	// 启动时先同步一次官方网段（force），再预热热点域名
-	accel.RefreshWarm()
-	t := time.NewTicker(refreshEvery)
+	var nextWarmAt time.Time
+	var lastLogged time.Duration = -1
+	// 1 秒粒度检查：空闲退避时几乎空转（一次时钟比较），
+	// 但任何真实请求都能在 1 秒内把预热叫醒。
+	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	for {
 		select {
 		case <-stop:
 			return
-		case <-t.C:
-			accel.RefreshWarm()
+		case now := <-t.C:
+			idle := accel.Idle()
+			interval := core.WarmInterval(idle)
+			if interval != lastLogged {
+				lastLogged = interval
+				if interval == core.ActiveInterval() {
+					log.Infof("预热节奏：60 秒一轮（检测到 GitHub 请求）")
+				} else {
+					log.Infof("空闲 %d 分钟，预热间隔放宽到 %s", int(idle.Minutes()), core.WarmIntervalText(interval))
+				}
+			}
+			if accel.ConsumeWarmRequest() || !now.Before(nextWarmAt) {
+				accel.RefreshWarm()
+				nextWarmAt = time.Now().Add(interval)
+			}
 		}
 	}
 }
