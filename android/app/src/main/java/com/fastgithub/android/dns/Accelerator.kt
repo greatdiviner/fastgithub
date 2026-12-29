@@ -2,6 +2,7 @@ package com.fastgithub.android.dns
 
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.core.Family
+import com.fastgithub.android.core.WarmScheduler
 import com.fastgithub.android.probe.GithubMeta
 import com.fastgithub.android.probe.IpPool
 import com.fastgithub.android.probe.Prober
@@ -34,6 +35,42 @@ class Accelerator(private val log: (String) -> Unit) {
     private val blacklist = ConcurrentHashMap<String, Long>()
     private val sem = Semaphore(PROBE_PARALLEL)
 
+    /**
+     * 最近一次"上层真的来问 GitHub 域名"的时刻。预热节奏只看它：
+     * 活跃（3 分钟内有人问）按 60 秒一轮；空闲则逐级退避到 5 分钟 / 30 分钟 / 2 小时。
+     * 空闲期间来了新请求，会把 [warmRequested] 置位，预热循环立刻补一轮。
+     */
+    @Volatile
+    private var lastDemandAt: Long = System.currentTimeMillis()
+
+    @Volatile
+    private var warmRequested: Boolean = true
+
+    /** 上层来查加速域名时调用（每次 DNS 查询，不是预热自己）。 */
+    fun noteDemand(now: Long = System.currentTimeMillis()) {
+        val prev = lastDemandAt
+        lastDemandAt = now
+        // 从空闲状态被唤醒：说明用户又开始用了，立刻补一轮，别等退避间隔到点
+        if (now - prev >= WarmScheduler.ACTIVE_WINDOW_MS) warmRequested = true
+    }
+
+    fun idleMs(now: Long = System.currentTimeMillis()): Long = now - lastDemandAt
+
+    /** 取出并清除"需要立刻预热"的标志。 */
+    fun consumeWarmRequest(): Boolean {
+        if (!warmRequested) return false
+        warmRequested = false
+        return true
+    }
+
+    /** 底层网络真实的系统解析器。由 VPN 服务注入（见 GithubVpnService）。 */
+    @Volatile
+    var systemResolver: (suspend (String) -> List<String>)? = null
+
+    /** dig 式的公共解析器（明文 53），作为候选补充来源。 */
+    @Volatile
+    var publicResolver: (suspend (String) -> List<String>)? = null
+
     data class Entry(val ips: List<String>, val at: Long, val ttlMs: Long)
 
     suspend fun resolve(host: String): List<String> {
@@ -63,13 +100,33 @@ class Accelerator(private val log: (String) -> Unit) {
     }
 
     private suspend fun compute(host: String, family: Family): List<String> {
-        val fromDoh = runCatching { doh.query(host) }.getOrElse { emptyList() }
+        // 三路候选来源必须并发：DNS 应答预算只有 900ms，串行问完（DoH 4s + 系统 1.2s + 公共 0.9s）
+        // 冷启动必然超预算、直接回空；并发后总耗时约等于最慢的那一路。
+        val (fromDoh, fromSystem, fromPublic) = coroutineScope {
+            val d = async { runCatching { doh.query(host) }.getOrElse { emptyList() } }
+            // 系统上游解析器：DoH 在国内对部分域名返回空（污染成 NXDOMAIN / 被拦）时，
+            // 这里给出的往往就是"关掉加速时能用的那个答案"。
+            val sy = async {
+                runCatching { systemResolver?.invoke(host) ?: emptyList() }.getOrElse { emptyList() }
+            }
+            // dig 式公共解析器（明文 53）：同一域名在不同解析器上看到的边缘不同，只信一路会漏地址；
+            // 被污染的地址会在后面的 TLS/内容校验里被剔掉。
+            val pu = async {
+                runCatching { publicResolver?.invoke(host) ?: emptyList() }.getOrElse { emptyList() }
+            }
+            Triple(d.await(), sy.await(), pu.await())
+        }
         if (fromDoh.isNotEmpty()) pool.add(family, fromDoh)
 
+        // 每个来源单独设配额：否则一个给出 10 条地址的解析器会挤满候选位，
+        // 探测名额（MAX_CANDIDATES / 并发 12）被它独占，其它来源的地址根本排不上队。
         val candidates = LinkedHashSet<String>()
-        candidates.addAll(fromDoh)
-        candidates.addAll(pool.snapshot(family))
-        cache[host]?.ips?.let { candidates.addAll(it) }
+        val join = { list: List<String>, quota: Int -> list.take(quota).forEach { candidates.add(it) }; Unit }
+        join(fromDoh, SOURCE_QUOTA)
+        join(fromSystem, SOURCE_QUOTA)
+        join(fromPublic, SOURCE_QUOTA)
+        join(pool.snapshot(family), SOURCE_QUOTA)
+        cache[host]?.ips?.let { join(it, 4) }
 
         val usable = candidates.filter { !isBlacklisted(host, it) }.take(MAX_CANDIDATES)
         val results = probeAll(host, usable, family)
@@ -89,8 +146,15 @@ class Accelerator(private val log: (String) -> Unit) {
                 .thenBy { it.scoreMs },
         ).map { it.ip }
 
-        // 全部探测失败时退回未测速的 DoH 结果：宁可慢，也不要让用户完全打不开。
-        val chosen = if (ranked.isNotEmpty()) ranked else fromDoh
+        // 回退顺序：探测坐实的结果 > 系统上游答案 > 未测速的 DoH 结果。
+        // 一个候选都没坐实（比如 Fastly 域名内容指纹全不中）时，系统上游给的地址比
+        // 我们瞎猜的 DoH 结果可信——那本来就是"关掉加速时能用"的那一份。
+        val hasVerified = results.any { it.verified }
+        val chosen = when {
+            hasVerified -> ranked
+            // 一个都没坐实：按"离你最近的真实解析器"排序兜底——系统的 > 公共的 > 加密 DoH 的
+            else -> (fromSystem + fromPublic + fromDoh + ranked).distinct()
+        }
         if (chosen.isNotEmpty()) {
             cache[host] = Entry(
                 ips = chosen,
@@ -100,9 +164,11 @@ class Accelerator(private val log: (String) -> Unit) {
             val confirmed = results.count { it.verified }
             val best = results.maxOfOrNull { it.rateKbps } ?: 0
             val rateText = if (best > 0) "最快 $best kbps" else "未测速"
-            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size}/${usable.size} 可用，内容确认 $confirmed，$rateText]")
+            val src = if (!hasVerified) "，多源兜底" else ""
+            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size}/${usable.size} 可用，内容确认 $confirmed，$rateText$src]")
+            log("  $host 来源：DoH ${fromDoh.size} / 系统 ${fromSystem.size} / 公共 ${fromPublic.size} / 池 ${pool.snapshot(family).size}")
         } else {
-            log("$host 无可用候选（DoH 与种子池均失败）")
+            log("$host 无可用候选（DoH ${fromDoh.size} / 上游 ${fromSystem.size} / 池 ${pool.snapshot(family).size}）")
         }
         return chosen
     }
@@ -143,7 +209,7 @@ class Accelerator(private val log: (String) -> Unit) {
             }.awaitAll().filterNotNull().toMutableList()
         }
 
-    /** 服务侧 60 秒循环调用：同步 meta（内部 6 小时节流）+ 强制刷新预热域名。 */
+    /** 服务侧循环调用：同步 meta（内部 6 小时节流）+ 强制刷新预热域名。 */
     suspend fun refreshWarm() {
         meta.sync(pool)
         for (h in Domains.warmHosts) {
@@ -179,6 +245,8 @@ class Accelerator(private val log: (String) -> Unit) {
     companion object {
         private const val PROBE_PARALLEL = 12
         private const val MAX_CANDIDATES = 24
+        /** 单个候选来源最多贡献几条地址，保证多源都有机会进入探测。 */
+        private const val SOURCE_QUOTA = 8
         private const val TTL_MS = 60_000L
         private const val RETRY_TTL_MS = 30_000L
         private const val BLACKLIST_MS = 15L * 60 * 1000
