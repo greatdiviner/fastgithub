@@ -83,7 +83,10 @@ class Accelerator(private val log: (String) -> Unit) {
                 at = System.currentTimeMillis(),
                 ttlMs = if (results.isEmpty()) RETRY_TTL_MS else TTL_MS,
             )
-            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size}/${usable.size} 可用]")
+            // 排序仍以 tcp+tls 为准：内容校验是"坐实可用"，不是"更快"。
+            // 但要把坐实数量打进日志，否则用户看到 5 个 IP 也不知道哪个真下载过首页。
+            val confirmed = results.count { it.verified }
+            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size}/${usable.size} 可用，内容确认 $confirmed]")
         } else {
             log("$host 无可用候选（DoH 与种子池均失败）")
         }
