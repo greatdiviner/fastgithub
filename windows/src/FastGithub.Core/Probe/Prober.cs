@@ -9,18 +9,56 @@ namespace FastGithub.Core.Probe;
 
 public sealed record ProbeResult(string Ip, int TcpMs, int TlsMs, int? HttpCode)
 {
-    /// <summary>排序依据：连接 + 握手耗时。HTTP 只用于否决假边缘，不参与排序。</summary>
+    /// <summary>排序依据：连接 + 握手耗时。内容校验只用于否决/坐实，不参与排序。</summary>
     public int ScoreMs => TcpMs + TlsMs;
+
+    /// <summary>
+    /// 内容校验是否真的坐实了：读到状态行，并且读到了预期内容。
+    /// 只读到状态行、或 body 没读全为 false —— 仍然可用，只是没坐实。
+    /// </summary>
+    public bool Verified { get; init; }
 }
 
+/// <summary>一个族的探测规格：请求形状 + 响应体内容指纹。Needles 为 null 表示该族没有可比对的内容。</summary>
+internal sealed record ProbeSpec(HttpRule Rule, string RangeHeader, string[] Needles);
+
 /// <summary>
-/// 单 IP 三段式探测：TCP 连接 → TLS 握手（带正确 SNI）→ 族级 HTTP 校验。
+/// 单 IP 四段式探测：TCP 连接 → TLS 握手（带正确 SNI）→ HTTP 状态行 → 响应体内容校验。
 ///
-/// 为什么必须做 HTTP 校验：部分边缘 TCP 能通、TLS 也能握手（证书对得上），
-/// 但请求会被 301 到主站或直接 404——这种"假边缘"选为最快 IP 后，用户下到的是坏文件。
+/// 为什么状态行还不够：200 只说明"对面愿意按 HTTP 应答"，不代表真能拿到内容。
+/// 假边缘、半死的 CDN 节点、被中间设备劫持的连接都能先给一个漂亮的状态行再断流。
+/// 所以最后一段会真的把首页前 2KB（或 API 的一小段 JSON）读下来核对内容指纹，
+/// 只有指纹命中才算"这个 IP 现在确实能替我下载东西"。
+///
+/// 反封锁措施（每台机器每天要跑上百次，必须像个正常浏览器）：
+///   1. 请求头是完整的桌面 Chrome 头（UA / Accept / Accept-Language），不是自定义客户端标识；
+///      自定义 UA 和空 UA 一样容易被 CDN 归入"非浏览器流量"。
+///   2. 显式 Accept-Encoding: identity —— 不要压缩体，否则读到的字节没法做文本核对。
+///   3. 首页带 Range: bytes=0-2047，只取前 2KB：既不下载几百 KB 的全量 HTML，
+///      又能拿到首字节内容；服务端忽略 Range 时读满 2KB 就主动断开。
+///   4. API 族打 /rate_limit：GitHub 明确该端点不计入速率限制配额。原先把探测打在
+///      /meta 上，未认证配额只有 60 次/小时，几分钟就会被 403 干净。
+///   5. 不发送 Cookie / Referer，一个 IP 一次探测只发一个请求，不做多路径抓取；
+///      同一 IP 结论缓存 60 秒、失败拉黑 15 分钟，实际频率远低于任何阈值。
 /// </summary>
 public sealed class Prober
 {
+    /// <summary>桌面 Chrome UA：与用户自己浏览器的第一跳完全同形。</summary>
+    private const string BrowserUa =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+        "Chrome/131.0.0.0 Safari/537.36";
+
+    private const string AcceptHeader =
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+
+    private const string AcceptLanguage = "zh-CN,zh;q=0.9,en;q=0.8";
+
+    /// <summary>首页只取前 2KB：够核对 DOCTYPE，又不会变成"下载整个首页"。</summary>
+    private const int BodyCap = 2048;
+
+    /// <summary>读 body 的独立小预算：读不到就降级，不让它拖垮整次探测。</summary>
+    private const int BodyReadMs = 400;
+
     public async Task<ProbeResult> ProbeAsync(
         string host,
         string ip,
@@ -61,15 +99,25 @@ public sealed class Prober
             var tlsMs = (int)sw.ElapsedMilliseconds;
 
             int? code = null;
-            var rule = Domains.RuleOf(family);
-            if (rule != null)
+            var verified = false;
+            var spec = SpecOf(family);
+            if (spec != null)
             {
-                code = await HttpCheckAsync(ssl, host, rule, readTimeoutMs, ct);
-                // code == null 表示读不到状态行（超时/对端不按 HTTP 应答）→ 降级为 TLS 可用
-                if (code.HasValue && !rule.Accept(code.Value)) return null; // 明确错误状态 → 假边缘
+                var result = await HttpCheckAsync(ssl, host, spec, readTimeoutMs, ct);
+                code = result.Code;
+
+                // 拿到明确错误状态 → 假边缘，直接淘汰
+                if (code.HasValue && !spec.Rule.Accept(code.Value)) return null;
+
+                if (code.HasValue)
+                {
+                    // HEAD / POST 这类没有可比对内容的族：状态行通过即视为坐实
+                    verified = spec.Needles == null || ContainsAny(result.Body, spec.Needles);
+                }
+                // code == null 表示连状态行都没读到（超时/对端不按 HTTP 应答）→ 降级为 TLS 可用
             }
 
-            return new ProbeResult(ip, tcpMs, tlsMs, code);
+            return new ProbeResult(ip, tcpMs, tlsMs, code) { Verified = verified };
         }
         catch
         {
@@ -94,15 +142,62 @@ public sealed class Prober
         return false;
     }
 
-    private static async Task<int?> HttpCheckAsync(SslStream ssl, string host, HttpRule rule, int timeoutMs, CancellationToken ct)
+    /// <summary>
+    /// 族的探测规格。与 Linux / Android 版逐条对齐（同一套路径、同一套指纹、同一套请求头），
+    /// 否则会出现"Windows 认为可用、Android 认为不可用"的分裂结论。
+    /// </summary>
+    private static ProbeSpec SpecOf(Family family)
+    {
+        switch (family)
+        {
+            case Family.Web:
+                // 首页前 2KB：GitHub 首页一定以 DOCTYPE 开头，由 CDN 直出，没有 JS 外壳兜底
+                return new ProbeSpec(Domains.RuleOf(Family.Web), "bytes=0-2047", new[] { "<!DOCTYPE", "<html" });
+
+            case Family.Api:
+                // /rate_limit 不计入速率配额（官方文档明示），是唯一能反复打的免费端点
+                return new ProbeSpec(Domains.RuleOf(Family.Api), null, new[] { "\"resources\"" });
+
+            case Family.Codeload:
+            case Family.Uploads:
+                // HEAD 拿不到 body；uploads 的 POST 本来就会被 4xx 顶回。两者只认状态行。
+                return new ProbeSpec(Domains.RuleOf(family), null, null);
+
+            default:
+                // RAW / ASSETS / PAGES：任意路径都可能 404，做内容校验会成片误杀，只验 TLS
+                return null;
+        }
+    }
+
+    private static bool ContainsAny(string body, string[] needles)
+    {
+        if (string.IsNullOrEmpty(body) || needles == null) return false;
+        foreach (var n in needles)
+        {
+            if (body.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    private readonly record struct HttpProbe(int? Code, string Body);
+
+    /// <summary>
+    /// 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 BodyCap 字节。
+    /// 任何一步读不到都返回空状态码（调用方按"降级"处理，不否决）。
+    /// </summary>
+    private static async Task<HttpProbe> HttpCheckAsync(SslStream ssl, string host, ProbeSpec spec, int timeoutMs, CancellationToken ct)
     {
         var sb = new StringBuilder();
-        sb.Append(rule.Method).Append(' ').Append(rule.Path).Append(" HTTP/1.1\r\n");
+        sb.Append(spec.Rule.Method).Append(' ').Append(spec.Rule.Path).Append(" HTTP/1.1\r\n");
         sb.Append("Host: ").Append(host).Append("\r\n");
-        sb.Append("User-Agent: FastGithubWin/1.0\r\n");
-        sb.Append("Accept: */*\r\n");
+        sb.Append("User-Agent: ").Append(BrowserUa).Append("\r\n");
+        sb.Append("Accept: ").Append(AcceptHeader).Append("\r\n");
+        sb.Append("Accept-Language: ").Append(AcceptLanguage).Append("\r\n");
+        // 不压缩：读到的必须是可核对的明文
+        sb.Append("Accept-Encoding: identity\r\n");
+        if (spec.RangeHeader != null) sb.Append("Range: ").Append(spec.RangeHeader).Append("\r\n");
         sb.Append("Connection: close\r\n");
-        if (rule.NeedsEmptyBody) sb.Append("Content-Length: 0\r\n");
+        if (spec.Rule.NeedsEmptyBody) sb.Append("Content-Length: 0\r\n");
         sb.Append("\r\n");
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -114,16 +209,51 @@ public sealed class Prober
             await ssl.FlushAsync(cts.Token);
 
             var line = await ReadLineAsync(ssl, 1024, cts.Token);
-            if (line == null) return null;
+            if (line == null) return new HttpProbe(null, null);
 
             // 形如 "HTTP/1.1 200 OK"
             var parts = line.Split(' ');
-            if (parts.Length < 2) return null;
-            return int.TryParse(parts[1], out var code) ? code : null;
+            if (parts.Length < 2 || !int.TryParse(parts[1], out var code)) return new HttpProbe(null, null);
+
+            if (spec.Needles == null) return new HttpProbe(code, null);
+            if (!spec.Rule.Accept(code)) return new HttpProbe(code, null);
+
+            // 跳过响应头，找到空行
+            var headerBytes = 0;
+            while (headerBytes < 8192)
+            {
+                var l = await ReadLineAsync(ssl, 2048, cts.Token);
+                if (l == null) return new HttpProbe(code, null);
+                headerBytes += l.Length + 2;
+                if (l.Length == 0) break;
+            }
+
+            // 只读前 BodyCap 字节，读满即放手（服务端忽略 Range 时也不会拖全量）
+            using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            bodyCts.CancelAfter(BodyReadMs);
+            var buf = new byte[512];
+            var acc = new List<byte>(BodyCap);
+            while (acc.Count < BodyCap)
+            {
+                var want = Math.Min(buf.Length, BodyCap - acc.Count);
+                int n;
+                try
+                {
+                    n = await ssl.ReadAsync(buf.AsMemory(0, want), bodyCts.Token);
+                }
+                catch
+                {
+                    break;
+                }
+                if (n <= 0) break;
+                for (var i = 0; i < n; i++) acc.Add(buf[i]);
+            }
+
+            return new HttpProbe(code, Encoding.UTF8.GetString(acc.ToArray()));
         }
         catch
         {
-            return null;
+            return new HttpProbe(null, null);
         }
     }
 

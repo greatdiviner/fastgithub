@@ -63,7 +63,10 @@ public static class Domains
     private static readonly Dictionary<Family, HttpRule> Rules = new()
     {
         [Family.Web] = new HttpRule("GET", "/", c => (c >= 200 && c <= 399) || c == 429),
-        [Family.Api] = new HttpRule("GET", "/meta", c => c == 200 || c == 429),
+        // /rate_limit 是 GitHub 官方唯一"不计入速率限制配额"的端点。
+        // 未认证配额只有 60 次/小时，把探测打在 /meta 上几分钟就会被 403 干净
+        // （表现就是 API 族莫名其妙 0 个可用、退回 DoH）。
+        [Family.Api] = new HttpRule("GET", "/rate_limit", c => c == 200 || c == 429),
         [Family.Codeload] = new HttpRule("HEAD", "/octocat/Hello-World/zip/refs/heads/master", c => c == 200 || c == 429),
         [Family.Uploads] = new HttpRule("POST", "/", c => !(c == 301 || c >= 500)),
         // 以下三族只验 TLS

@@ -99,6 +99,8 @@ public sealed class Accelerator : IDisposable
         }
 
         var results = await ProbeAllAsync(host, usable, family, ct);
+        // 排序仍以 tcp+tls 的握手耗时为准：内容校验只是"坐实可用"，不是"更快"。
+        // 把 verified 前置会让一个刚能读通但慢 300ms 的边缘压过明显更快的候选，得不偿失。
         var ranked = results.OrderBy(r => r.ScoreMs).Select(r => r.Ip).ToList();
 
         // 全部探测失败时退回未测速的 DoH 结果：宁可慢，也不要让用户完全打不开。
@@ -106,7 +108,8 @@ public sealed class Accelerator : IDisposable
         if (chosen.Count > 0)
         {
             _cache[host] = new Entry(chosen, Now, results.Count == 0 ? RetryTtlMs : TtlMs);
-            _log($"{host} → {string.Join("/", chosen.Take(3))}  [{results.Count}/{usable.Count} 可用]");
+            var confirmed = results.Count(r => r.Verified);
+            _log($"{host} → {string.Join("/", chosen.Take(3))}  [{results.Count}/{usable.Count} 可用，内容确认 {confirmed}]");
         }
         else
         {
