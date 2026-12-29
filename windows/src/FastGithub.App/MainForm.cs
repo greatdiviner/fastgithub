@@ -1,0 +1,552 @@
+using System.Drawing;
+using System.Net;
+using System.Net.Sockets;
+using FastGithub.App.Windows;
+using FastGithub.Core;
+
+namespace FastGithub.App;
+
+/// <summary>
+/// 主窗口。刻意用"按钮式开关"而不是自定义 Switch 控件：
+/// 自定义控件在不同 DPI / 主题下的渲染差异最容易出事故，而这里的功能根本不依赖开关的动画。
+/// </summary>
+public sealed class MainForm : Form
+{
+    private static readonly Color Bg = Color.FromArgb(0x0D, 0x11, 0x17);
+    private static readonly Color Card = Color.FromArgb(0x16, 0x1B, 0x22);
+    private static readonly Color TextColor = Color.FromArgb(0xE6, 0xED, 0xF3);
+    private static readonly Color Muted = Color.FromArgb(0x8B, 0x94, 0x9E);
+    private static readonly Color Ok = Color.FromArgb(0x3F, 0xB9, 0x50);
+    private static readonly Color Warn = Color.FromArgb(0xFF, 0xB7, 0x4D);
+    private static readonly Color Err = Color.FromArgb(0xF8, 0x51, 0x49);
+    private static readonly Color Primary = Color.FromArgb(0x1F, 0x6F, 0xEB);
+
+    private readonly Label _title = new();
+    private readonly Label _subtitle = new();
+    private readonly Label _sectionLabel = new();
+    private readonly Label _status = new();
+    private readonly Label _warn = new();
+    private readonly Label _stats = new();
+    private readonly Button _toggle = new();
+    private readonly Button _refresh = new();
+    private readonly Button _copyLog = new();
+    private readonly Button _openLog = new();
+    private readonly TextBox _logBox = new();
+    private readonly System.Windows.Forms.Timer _statsTimer = new();
+
+    private Accelerator _accel;
+    private DnsPacketServer _server;
+    private UpstreamForwarder _upstream;
+    private DnsGateway _gateway;
+    private DnsSnapshot _snapshot;
+    private CancellationTokenSource _warmCts;
+    private volatile bool _running;
+    private bool _busy;
+
+    public MainForm()
+    {
+        BuildUi();
+        Load += OnFormLoad;
+        FormClosing += OnFormClosing;
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    private void BuildUi()
+    {
+        Text = "GitHub 加速";
+        ClientSize = new Size(544, 656);
+        MinimumSize = new Size(560, 520);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Bg;
+        ForeColor = TextColor;
+        Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        DoubleBuffered = true;
+
+        _title.Text = "GitHub 加速";
+        _title.Font = new Font("Microsoft YaHei UI", 19f, FontStyle.Bold, GraphicsUnit.Point);
+        _title.ForeColor = TextColor;
+        _title.AutoSize = false;
+        _title.Bounds = new Rectangle(20, 14, 500, 36);
+
+        _subtitle.Text = "DNS 接管 · 最优 IP 选路 · 不改 TLS";
+        _subtitle.ForeColor = Muted;
+        _subtitle.AutoSize = false;
+        _subtitle.Bounds = new Rectangle(20, 52, 500, 20);
+
+        _sectionLabel.Text = "启用加速";
+        _sectionLabel.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold, GraphicsUnit.Point);
+        _sectionLabel.ForeColor = TextColor;
+        _sectionLabel.AutoSize = false;
+        _sectionLabel.Bounds = new Rectangle(20, 88, 500, 24);
+
+        _status.Text = "未运行";
+        _status.Font = new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold, GraphicsUnit.Point);
+        _status.ForeColor = Ok;
+        _status.AutoSize = false;
+        _status.Bounds = new Rectangle(20, 114, 500, 26);
+
+        _warn.Text = "需要管理员权限（UAC 提权）。加速期间本程序接管 127.0.0.1:53；停止或退出会自动还原 DNS。" +
+                     "若 Windows 11 开启了「加密 DNS（DoH）」，请先关闭，否则部分流量会绕过本程序。";
+        _warn.ForeColor = Warn;
+        _warn.AutoSize = false;
+        _warn.Bounds = new Rectangle(20, 142, 504, 60);
+
+        StyleButton(_toggle, "启用加速", Primary, Color.FromArgb(0x38, 0x8B, 0xFD));
+        _toggle.Bounds = new Rectangle(20, 206, 236, 44);
+        _toggle.Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold, GraphicsUnit.Point);
+        _toggle.Click += ToggleClick;
+
+        StyleButton(_refresh, "刷新 IP 池", Card, Color.FromArgb(0x30, 0x36, 0x3D));
+        _refresh.Bounds = new Rectangle(268, 206, 130, 44);
+        _refresh.Click += RefreshClick;
+
+        StyleButton(_openLog, "日志文件", Card, Color.FromArgb(0x30, 0x36, 0x3D));
+        _openLog.Bounds = new Rectangle(410, 206, 114, 44);
+        _openLog.Click += OpenLogClick;
+
+        StyleButton(_copyLog, "复制日志", Card, Color.FromArgb(0x30, 0x36, 0x3D));
+        _copyLog.Bounds = new Rectangle(20, 258, 110, 32);
+        _copyLog.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
+        _copyLog.Click += CopyLogClick;
+
+        _stats.Text = "服务未运行";
+        _stats.ForeColor = Muted;
+        _stats.AutoSize = false;
+        _stats.Bounds = new Rectangle(140, 264, 384, 22);
+
+        _logBox.Multiline = true;
+        _logBox.ReadOnly = true;
+        _logBox.ScrollBars = ScrollBars.Vertical;
+        _logBox.BackColor = Card;
+        _logBox.ForeColor = Color.FromArgb(0xC9, 0xD1, 0xD9);
+        _logBox.BorderStyle = BorderStyle.FixedSingle;
+        _logBox.Font = new Font("Consolas", 9f, FontStyle.Regular, GraphicsUnit.Point);
+        _logBox.Bounds = new Rectangle(20, 296, 504, 340);
+        _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
+        _logBox.WordWrap = true;
+
+        Controls.Add(_title);
+        Controls.Add(_subtitle);
+        Controls.Add(_sectionLabel);
+        Controls.Add(_status);
+        Controls.Add(_warn);
+        Controls.Add(_toggle);
+        Controls.Add(_refresh);
+        Controls.Add(_openLog);
+        Controls.Add(_copyLog);
+        Controls.Add(_stats);
+        Controls.Add(_logBox);
+
+        _statsTimer.Interval = 1000;
+        _statsTimer.Tick += (_, _) => UpdateStats();
+    }
+
+    private static void StyleButton(Button button, string text, Color back, Color border)
+    {
+        button.Text = text;
+        button.FlatStyle = FlatStyle.Flat;
+        button.FlatAppearance.BorderSize = 1;
+        button.FlatAppearance.BorderColor = border;
+        button.FlatAppearance.MouseOverBackColor = ControlPaint.Light(back, 0.15f);
+        button.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(back, 0.1f);
+        button.BackColor = back;
+        button.ForeColor = TextColor;
+        button.UseVisualStyleBackColor = false;
+        button.Cursor = Cursors.Hand;
+    }
+
+    // ------------------------------------------------------------------ 生命周期
+
+    private void OnFormLoad(object sender, EventArgs e)
+    {
+        AppLog.Appended += OnLogAppended;
+        _logBox.Text = AppLog.Dump();
+
+        Log("应用启动");
+        Log($"日志文件：{AppLog.FilePath}");
+        _accel = new Accelerator(msg => AppLog.Write("selector  " + msg));
+
+        _ = RestoreLeftoverAsync();
+    }
+
+    /// <summary>上次异常退出会留下 state.json：先还原，避免机器处于"DNS 指向没人监听的 53 端口"状态。</summary>
+    private async Task RestoreLeftoverAsync()
+    {
+        var leftover = WindowsDns.TryLoadState();
+        if (leftover == null)
+        {
+            SetStatus("未运行", Ok);
+            return;
+        }
+
+        SetStatus("正在还原上次残留的 DNS 配置…", Warn);
+        Log($"检测到上次未清理的 DNS 快照（{leftover.CapturedAt}），正在还原");
+        try
+        {
+            var failures = await Task.Run(() => WindowsDns.Restore(leftover));
+            WindowsDns.FlushDns();
+            WindowsDns.ClearState();
+            foreach (var f in failures) Log("  " + f);
+            if (failures.Count == 0)
+            {
+                SetStatus("未运行（已修复上次残留的 DNS 配置）", Ok);
+                Log("残留 DNS 已还原");
+            }
+            else
+            {
+                SetStatus("未运行（部分网卡还原失败，见日志）", Warn);
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"还原残留失败：{ex.Message}");
+            SetStatus("未运行（残留 DNS 未还原，见日志）", Err);
+        }
+        RefreshNetworkSummary();
+    }
+
+    private async void OnFormClosing(object sender, FormClosingEventArgs e)
+    {
+        AppLog.Appended -= OnLogAppended;
+        if (!_running) return;
+
+        // 关窗时必须把 DNS 还回去，否则用户一退出就断网。
+        SetStatus("正在停止并还原 DNS…", Warn);
+        e.Cancel = true;
+        try
+        {
+            await StopAsync();
+        }
+        catch (Exception ex)
+        {
+            Log($"停止时异常：{ex.Message}");
+        }
+        Close();
+    }
+
+    // ------------------------------------------------------------------ 启停
+
+    private async void ToggleClick(object sender, EventArgs e)
+    {
+        if (_busy) return;
+        if (_running) await StopAsync();
+        else await StartAsync();
+    }
+
+    private async Task StartAsync()
+    {
+        _busy = true;
+        _toggle.Enabled = false;
+        SetStatus("正在启动…", Muted);
+        Log("开始启用加速");
+
+        DnsPacketServer server = null;
+        try
+        {
+            // 1) 先把 53 端口占住，再动系统 DNS —— 顺序反了会出现"系统已经指向一个没人听的端口"的窗口期。
+            try
+            {
+                server = new DnsPacketServer(IPAddress.Loopback, 53, HandleQueryAsync, m => AppLog.Write("dns  " + m));
+                server.Start();
+            }
+            catch (SocketException ex)
+            {
+                throw new InvalidOperationException(
+                    $"无法监听 127.0.0.1:53（{ex.SocketErrorCode}）。常见原因：Internet 连接共享(ICS)、其它 DNS 服务占用、" +
+                    "或上一个实例没退干净。请先在 服务 里停掉「Internet Connection Sharing (ICS)」，再重试。", ex);
+            }
+
+            // 2) 抓快照（必须在改动之前）
+            var snapshot = await Task.Run(() => WindowsDns.Capture());
+            foreach (var line in snapshot.Describe()) Log("  网卡 " + line);
+
+            // 3) 写崩溃兜底，再改 DNS
+            WindowsDns.SaveState(snapshot);
+            var failures = await Task.Run(() => WindowsDns.Apply(snapshot));
+            foreach (var f in failures) Log("  " + f);
+
+            var configured = await Task.Run(() => WindowsDns.CurrentConfigured());
+            var taken = configured.Count(kv => kv.Value.Contains(WindowsDns.LocalDns));
+            Log($"DNS 已指向 127.0.0.1 的网卡数：{taken}");
+
+            if (taken == 0)
+            {
+                WindowsDns.Restore(snapshot);
+                WindowsDns.ClearState();
+                throw new InvalidOperationException("所有网卡的 DNS 都没能改成功，加速未生效（详见日志）。");
+            }
+
+            WindowsDns.FlushDns();
+
+            _server = server;
+            _upstream = new UpstreamForwarder(snapshot.Upstreams, m => AppLog.Write("upstream  " + m));
+            _gateway = new DnsGateway(_accel, q => _upstream.Forward(q), m => AppLog.Write("gateway  " + m));
+            Log($"上游 DNS：{string.Join(", ", _upstream.Servers)}");
+            _snapshot = snapshot;
+            _running = true;
+
+            SetStatus($"运行中（已接管 {taken} 张网卡的 DNS）", Ok);
+            _toggle.Text = "停止加速";
+            _toggle.FlatAppearance.BorderColor = Color.FromArgb(0xF8, 0x51, 0x49);
+            _toggle.BackColor = Color.FromArgb(0x2D, 0x1A, 0x1C);
+            _statsTimer.Start();
+            UpdateStats();
+            RefreshNetworkSummary();
+            StartWarmLoop();
+            Log("加速已启用");
+        }
+        catch (Exception ex)
+        {
+            Log("启动失败：" + ex.Message);
+            SetStatus("启动失败（见日志）", Err);
+            if (server != null)
+            {
+                try { await server.DisposeAsync(); } catch { }
+            }
+            _server = null;
+            _running = false;
+        }
+        finally
+        {
+            _busy = false;
+            _toggle.Enabled = true;
+        }
+    }
+
+    private async Task StopAsync()
+    {
+        _busy = true;
+        _toggle.Enabled = false;
+        SetStatus("正在停止…", Muted);
+        Log("开始停止加速");
+
+        _statsTimer.Stop();
+        try { _warmCts?.Cancel(); } catch { }
+
+        try
+        {
+            if (_server != null)
+            {
+                await _server.DisposeAsync();
+                _server = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log("关闭 DNS 服务异常：" + ex.Message);
+        }
+
+        try { _upstream?.Dispose(); } catch { }
+        _upstream = null;
+        _gateway = null;
+
+        if (_snapshot != null)
+        {
+            try
+            {
+                var failures = await Task.Run(() => WindowsDns.Restore(_snapshot));
+                foreach (var f in failures) Log("  " + f);
+                WindowsDns.FlushDns();
+                WindowsDns.ClearState();
+                Log(failures.Count == 0 ? "DNS 已按快照还原" : "DNS 还原部分失败（见日志，可重启网卡或手动改回）");
+            }
+            catch (Exception ex)
+            {
+                Log("还原 DNS 失败：" + ex.Message + "（快照保留在 state.json，下次启动会自动重试）");
+            }
+        }
+
+        _snapshot = null;
+        _running = false;
+        SetStatus("未运行", Ok);
+        _toggle.Text = "启用加速";
+        _toggle.FlatAppearance.BorderColor = Color.FromArgb(0x38, 0x8B, 0xFD);
+        _toggle.BackColor = Primary;
+        _stats.Text = "服务未运行";
+        RefreshNetworkSummary();
+
+        _busy = false;
+        _toggle.Enabled = true;
+        Log("已停止");
+    }
+
+    // ------------------------------------------------------------------ DNS 处理
+
+    /// <summary>真正的分发逻辑在 Core 的 DnsGateway 里（可被构建机端到端验证），这里只做委托。</summary>
+    private Task<byte[]> HandleQueryAsync(byte[] packet, CancellationToken ct)
+        => _gateway != null ? _gateway.HandleAsync(packet, ct) : Task.FromResult<byte[]>(null);
+
+    // ------------------------------------------------------------------ 预热
+
+    private void StartWarmLoop()
+    {
+        _warmCts = new CancellationTokenSource();
+        var ct = _warmCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await _accel.RefreshWarmAsync(ct);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    AppLog.Write("预热异常：" + ex.Message);
+                }
+
+                try { await Task.Delay(60_000, ct); }
+                catch { return; }
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------ 按钮
+
+    private async void RefreshClick(object sender, EventArgs e)
+    {
+        if (_busy) return;
+        _busy = true;
+        _refresh.Enabled = false;
+        var previous = _status.Text;
+        SetStatus("正在刷新 IP 池…", Muted);
+        try
+        {
+            _accel ??= new Accelerator(msg => AppLog.Write("selector  " + msg));
+            await Task.Run(async () =>
+            {
+                await _accel.SyncMetaAsync(true);
+                await _accel.RefreshWarmAsync();
+            });
+            _accel.InvalidateCache();
+            Log("IP 池已刷新：" + PoolSummary());
+        }
+        catch (Exception ex)
+        {
+            Log("刷新 IP 池失败：" + ex.Message);
+        }
+        finally
+        {
+            _refresh.Enabled = true;
+            _busy = false;
+            SetStatus(previous, _running ? Ok : Ok);
+        }
+    }
+
+    private void CopyLogClick(object sender, EventArgs e)
+    {
+        try
+        {
+            Clipboard.SetText(AppLog.Dump());
+            Log($"日志已复制到剪贴板（{AppLog.Dump().Split('\n').Length} 行）");
+        }
+        catch (Exception ex)
+        {
+            Log("复制失败：" + ex.Message);
+        }
+    }
+
+    private void OpenLogClick(object sender, EventArgs e)
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(AppLog.FilePath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = AppLog.FilePath,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Log("打开日志失败：" + ex.Message);
+        }
+    }
+
+    // ------------------------------------------------------------------ 杂项
+
+    private string PoolSummary()
+    {
+        if (_accel == null) return "（未初始化）";
+        var parts = new List<string>();
+        foreach (Family f in Enum.GetValues(typeof(Family)))
+        {
+            parts.Add($"{f}={_accel.Pool.Snapshot(f).Count}");
+        }
+        return string.Join(" ", parts);
+    }
+
+    /// <summary>WMI 查询有一两百毫秒开销，放到线程池里做，别卡界面。</summary>
+    private void RefreshNetworkSummary()
+    {
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var configured = WindowsDns.CurrentConfigured();
+                var local = configured.Count(kv => kv.Value.Contains(WindowsDns.LocalDns));
+                Log($"当前系统 DNS：{configured.Count} 张活动网卡，其中 {local} 张指向 127.0.0.1");
+            }
+            catch (Exception ex)
+            {
+                Log("读取当前 DNS 失败：" + ex.Message);
+            }
+        });
+    }
+
+    private void UpdateStats()
+    {
+        if (!_running || _server == null)
+        {
+            _stats.Text = "服务未运行";
+            return;
+        }
+        var upstream = _snapshot?.Upstreams?.FirstOrDefault() ?? "-";
+        _stats.Text = $"查询 {_server.QueryCount} · 应答 {_server.AnswerCount} · 缓存域名 {_accel?.CachedHostCount ?? 0} · 上游 {upstream}";
+    }
+
+    private void SetStatus(string text, Color color)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(new Action(() => SetStatus(text, color)));
+            return;
+        }
+        _status.Text = text;
+        _status.ForeColor = color;
+    }
+
+    private void Log(string message) => AppLog.Write(message);
+
+    private void OnLogAppended(string line)
+    {
+        if (IsDisposed) return;
+        try
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<string>(OnLogAppended), line);
+                return;
+            }
+            if (_logBox.Lines.Length > 900)
+            {
+                _logBox.Text = string.Join(Environment.NewLine,
+                    _logBox.Lines.Skip(_logBox.Lines.Length - 600));
+            }
+            _logBox.AppendText(line + Environment.NewLine);
+        }
+        catch
+        {
+            // 关窗过程中控件可能已释放
+        }
+    }
+}
