@@ -10,7 +10,8 @@ public static class AppLog
 {
     private static readonly object Gate = new();
     private static readonly List<string> Lines = new();
-    private const int MaxLines = 800;
+    // 内存保留约 2 万行（1~2 MB）：界面只渲染其中一段窗口，历史靠"向上滚动"按需加载。
+    private const int MaxLines = 20000;
 
     public static string FilePath { get; set; } = "";
 
@@ -47,5 +48,14 @@ public static class AppLog
     public static string Dump()
     {
         lock (Gate) return string.Join(Environment.NewLine, Lines);
+    }
+
+    /// <summary>
+    /// 返回全部行的副本。界面启动时拿它做数据源，之后靠 Appended 事件增量维护，
+    /// 因此不需要每次刷新都来这里拷一遍。
+    /// </summary>
+    public static IReadOnlyList<string> Snapshot()
+    {
+        lock (Gate) return Lines.ToArray();
     }
 }
