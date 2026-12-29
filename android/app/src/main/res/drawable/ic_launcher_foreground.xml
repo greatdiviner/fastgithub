@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 自适应图标前景：git 分叉符号（108x108，内容落在 30~78 安全区内）。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 主干上下两端节点 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,34 a6,6 0 1,1 12,0 a6,6 0 1,1 -12,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,74 a6,6 0 1,1 12,0 a6,6 0 1,1 -12,0" />
+    <!-- 右侧分支节点 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M62,58 a6,6 0 1,1 12,0 a6,6 0 1,1 -12,0" />
+
+    <!-- 主干 -->
+    <path
+        android:pathData="M44,40 L44,68"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round" />
+    <!-- 分支：从主干中部横向引出，接到右侧节点 -->
+    <path
+        android:pathData="M44,56 C50,56 54,58 62,58"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round" />
+</vector>

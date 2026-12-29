@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 7.x（24/25）没有自适应图标，用带圆角底板的单层矢量顶上 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path
+        android:fillColor="#0B1B33"
+        android:pathData="M20,4h68a16,16 0 0,1 16,16v68a16,16 0 0,1 -16,16h-68a16,16 0 0,1 -16,-16v-68a16,16 0 0,1 16,-16z" />
+
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,34 a6,6 0 1,1 12,0 a6,6 0 1,1 -12,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,74 a6,6 0 1,1 12,0 a6,6 0 1,1 -12,0" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M62,58 a6,6 0 1,1 12,0 a6,6 0 1,1 -12,0" />
+    <path
+        android:pathData="M44,40 L44,68"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M44,56 C50,56 54,58 62,58"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round" />
+</vector>

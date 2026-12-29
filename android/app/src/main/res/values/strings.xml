@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GitHub 加速</string>
+    <string name="subtitle">DNS 接管 · 最优 IP 选路 · 不改 TLS</string>
+    <string name="status_idle">未运行</string>
+    <string name="status_running">已启用 · DNS 加速中</string>
+    <string name="switch_label">启用加速</string>
+    <string name="btn_refresh">刷新 IP 池</string>
+    <string name="btn_logs">查看日志</string>
+    <string name="notif_channel">加速服务</string>
+    <string name="notif_title">GitHub 加速运行中</string>
+    <string name="notif_text">DNS 已接管，正在为 GitHub 域名返回最优 IP</string>
+</resources>

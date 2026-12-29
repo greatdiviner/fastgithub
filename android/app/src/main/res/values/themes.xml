@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.FastGithub" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#1F6FEB</item>
+        <item name="colorPrimaryDark">#131721</item>
+        <item name="colorAccent">#1F6FEB</item>
+        <item name="colorSecondary">#1F6FEB</item>
+        <item name="android:statusBarColor">#131721</item>
+        <item name="android:windowBackground">#0D1117</item>
+    </style>
+</resources>
