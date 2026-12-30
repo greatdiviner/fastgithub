@@ -228,7 +228,7 @@ GithubVpnService.onStartCommand(START)
 3. `addDisallowedApplication(packageName)` 不可移除（见 4.2）。
 4. 探测必须带正确 SNI 的 TLS 握手，不能只测 TCP：只测 TCP 会选中"能连但不提供 GitHub 服务"的 IP。
 5. 候选池、缓存、拉黑表必须按 `Family` 隔离。跨族复用是假边缘的主要来源。
-6. AAAA 一律 NODATA。给加速域名返回 IPv6 会让客户端绕过整套 IPv4 选路。
+6. AAAA 只回**实测坐实过**的 v6 地址（最多 2 条，按需探测、不进预热循环）；一条都坐不实就回 NODATA，让客户端自然退回 IPv4（Happy Eyeballs）。
 7. DNS 线程里任何外部调用都必须有上限（当前 900ms）。禁止无超时的阻塞。
 8. **开关必须用 `SwitchMaterial`（M2）+ `app:showText="false"`**。两个坑都在这里：
    - 用 M3 的 `materialswitch.MaterialSwitch`：M2 主题解析不出它的 thumb/track，控件宽度为 0，界面上完全看不见开关；
@@ -283,7 +283,7 @@ GithubVpnService.onStartCommand(START)
 | 从后台 / 最小化 / 冻结回来 | 一律复位为跟随并强制滚到底 |
 | **未跟随时静止 10 秒且无任何操作** | **自动回到底部，恢复跟随** |
 
-最后一条补的是"翻完就走开"这种情形：只暂停跟随会让界面永远吊在半截历史里。判定只看**人还在不在**——滚轮、按住拖动、触摸、方向键都算活动，每次都重置静止计时；按住滚动条不动不会被误判成"人走了"。阈值 10 s，实现上每秒检查一次（`OnLogIdleTick` / `setInterval` / `idleBackTicker`）。
+最后一条补的是"翻完就走开"这种情形：只暂停跟随会让界面永远吊在半截历史里。判定只看**人还在不在**——滚轮、按住拖动、触摸、方向键都算活动，每次都重置静止计时；按住滚动条不动不会被误判成"人已经走了"。阈值 10 s，实现上每秒检查一次（`OnLogIdleTick` / `setInterval` / `idleBackTicker`）。
 
 ## 候选来源与预热节奏（1.0.13 / 1.0.7 / 1.0.5）
 
@@ -305,7 +305,7 @@ GithubVpnService.onStartCommand(START)
 - 档位变化会写日志（`空闲 N 分钟，预热间隔放宽到 …` / `预热节奏：60 秒一轮`）。
 - 常量：`WarmScheduler`（Android Kotlin / Windows C# / Linux `core.WarmInterval`），三端同一套数值。
 
-### 2. 候选来源：多源取并集（Android 已实现，Windows/Linux 待移植）
+### 2. 候选来源：多源取并集（四端一致）
 
 单靠 DoH 会漏地址：国内 DoH（阿里 / 腾讯 / 360）对 `raw.githubusercontent.com`、`objects.githubusercontent.com` 这类 Fastly 域名经常返回空或被污染成 NXDOMAIN，候选为 0 就会回 NODATA，表现是"关掉加速能上、开了反而上不了"。
 
@@ -410,7 +410,7 @@ TCP/IP 头，比显示值多 5% 上下。这个误差方向是安全的（宁少
 - **TTL 与宽限**：`ttl=120s`、`grace=60s`。过期但未超宽限 → 立刻返回旧答案，同时把该域名放进"待补刷"集合，由预热循环**只补刷这几个域名**，不跑一整套预热域名。
 - **负缓存**：探测结果为空时记 10 秒，期间同类查询直接回空并走上游转发。
 - **SAN 校验**：证书 SAN 里必须有该域名（支持 `*.` 一层通配）；**拿不到证书时不降级**（只用于"发现"，不用于"否决"）。
-- **借用触发条件**：`可用候选为空`，或`本族有内容指纹且一条都没坐实`。RAW / ASSETS / PAGES / codeload(HEAD) 没有内容指纹，**不按"未坐实"触发借用**——对它们借用等于白花流量。
+- **借用触发条件**：`可用候选为空`，或 `本族有内容指纹且一条都没坐实`。RAW / ASSETS / PAGES / codeload(HEAD) 没有内容指纹，**不按"未坐实"触发借用**——对它们借用等于白花流量。
 - **日志文案**：没有内容指纹的族显示"仅验 TLS+证书"，不再显示会被误读成"什么都没确认"的"内容确认 0"。
 
 ### 实测（Linux，2026-12-30）
@@ -485,3 +485,38 @@ TCP/IP 头，比显示值多 5% 上下。这个误差方向是安全的（宁少
 
 - **IPv6 + Happy Eyeballs**：需要探测 IPv6 候选并在 PTR/A 应答中增加 AAAA，探测侧会增加约 1/3 候选量，不是零净增。
 - **传输层兜底（代理 / 隧道）**：用户已明确拒绝代理、镜像前缀、免费 VPN，且违反"不改 TLS、不做代理"边界。
+
+## 轮换复验与降流量（1.0.19，对齐 Linux 1.0.12 / macOS 1.0.13）
+
+旧版每轮整池重探：只要有一批域名被查询，每个域名的全部候选都会被重新 TLS + 下载，稳态消耗约 1MB/轮。1.0.19 改为：
+
+| 机制 | 行为 |
+| --- | --- |
+| 轮换复验 | 上一轮首选每轮必验；其余候选按 `verifiedAt` 最老先排，健康时每轮复验 6 个（标准档）/ 3 个（省流量档） |
+| 探索降频 | 已有多条坐实结果时每轮只探索 1 个新候选（隔轮），标准档 2 个 |
+| 测速复用连接 | 先并发只做 TCP 建连（按 `tcpMs` 挑测速对象），再在这条已建好的 socket 上做 TLS + 内容指纹 + 定量测速，不再重开一次 TCP+TLS |
+| 测速缓存 | 测速结论 10 分钟（标准）/ 15 分钟（省流量）内不重复下载；候选超 24 个（标准）/ 12 个（省流量）淘汰最旧 |
+| 测速平滑 + 首选迟滞 | 新测速与上轮按 2:1 加权；上轮首选本轮仍坐实且吞吐 ≥ 最佳 60% 保持第一 |
+| 可用池落盘 | `filesDir/pool-cache.json` 只落"来自至少一条坐实结果"的地址；`onNetworkChanged` / 停止服务即清；重启后首个查询直接作答、后台补验，第一轮只复验 1 条 |
+| 自适应 DNS 预算 | `budgetFor(base)` = `clamp(3×EWMA+400ms, base, 2500ms)`，只花时间不花字节 |
+| `/meta` 条件请求 | 带 `If-None-Match`，304 按 `META_REQ_OVERHEAD+200` 记流量；ETag 存 `filesDir/meta-etag.txt` |
+| 指纹读取 | `BODY_CAP` 2048 → 1024 字节 |
+| 应答 6 条 | `MAX_ANSWERS` 4 → 6，`diversifyAnswers` 按 /24 分组轮转（不再只是前两条错开） |
+
+**对齐情况**：以上机制与 IPv6 / Happy Eyeballs（按需探测、只回坐实过的 AAAA、两轮全灭熔断 30 分钟）已同步到 Android 1.0.20+ / Windows 1.0.13+ / Linux 1.0.13 / macOS 1.0.14 四端。
+
+## 流量核算与稳态降频（1.0.21）
+
+四端同一口径，分两半：先把账算准，再把频率降下来。
+
+**A. 统计口径补齐（零行为变化）**：`Prober` 在 TLS 握手成功后记入 2KB（实测 1.87–1.97KB：客户端 hello 0.6KB + 证书链 1.4KB）。过去只记 HTTP 请求与响应，只做 TLS+SAN 校验的族（RAW / ASSETS / PAGES / HEAD 类）等于完全不计字节，界面数字比链路少约 20%。
+
+**B1. 只验 TLS 的族复验周期 ×2**：`ProfileConfirmTTLFor(hasHTTPRule)` / `Profiles.ConfirmTtlFor(hasHttpRule)`，有指纹族 5/8 分钟不变，只验 TLS 的族放宽到 10/16 分钟——这类族没有内容指纹可比，结论衰减慢。
+
+**B2. 冷启动分批**：`ColdStartBatch`（标准 8 / 省流量 4）/ `ProfileColdStartBatch()` / `Profiles.ColdStartBatch`，坐实不足 6 条才补第二批，最多补两波。
+
+**B3. 稳态自适应降频**：`HealthStats` / `HealthMeter` 增加"连续健康轮次"（首选坐实才 +1，任何失败清零），`WarmScheduler` / `WarmInterval` 在 ≥3 轮后把活跃期间隔 ×2（60→120 秒、300→600 秒）。
+
+**B4. 强制省流量**：`Profiles.ForceLean` / `ProfileLean` 钉住开关，网络监听判成不限量时不切回标准档，并打日志说明原因。
+
+界面入口：主界面「强制省流量」开关（SharedPreferences 的 `force_lean`）。
