@@ -388,9 +388,6 @@ func dialSelf(addr string) error {
 	if err != nil {
 		return err
 	}
-	if err < 12 {
-		return nil
-	}
 	if n < 12 {
 		return fmt.Errorf("short response")
 	}
