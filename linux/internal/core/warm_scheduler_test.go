@@ -6,7 +6,7 @@ import (
 )
 
 func TestWarmIntervalBackoff(t *testing.T) {
-	if got := WarmInterval(0); got != activeInterval {
+	if got := WarmInterval(0); got != ActiveInterval() {
 		t.Fatalf("活跃期应为 60 秒一轮，得到 %v", got)
 	}
 	a := WarmInterval(5 * time.Minute)
