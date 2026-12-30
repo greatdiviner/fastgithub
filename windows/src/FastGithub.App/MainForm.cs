@@ -35,6 +35,8 @@ public sealed class MainForm : Form
     private readonly Button _toggle = new();
     private readonly Button _refresh = new();
     private readonly Button _copyLog = new();
+    /// <summary>强制省流量：桌面端判不出蜂窝，热点/5G CPE 会被当成 WiFi，只能让用户自己钉住。</summary>
+    private readonly Button _lean = new();
     private readonly Button _openLog = new();
     private readonly TextBox _logBox = new();
     private readonly System.Windows.Forms.Timer _statsTimer = new();
@@ -162,6 +164,12 @@ public sealed class MainForm : Form
         _copyLog.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Regular, GraphicsUnit.Point);
         _copyLog.Click += CopyLogClick;
 
+        StyleButton(_lean, "省流量档：关", Card, Color.FromArgb(0x30, 0x36, 0x3D));
+        _lean.Bounds = new Rectangle(416, 84, 108, 26);
+        _lean.Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
+        _lean.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _lean.Click += LeanClick;
+
         _stats.Text = "服务未运行";
         _stats.ForeColor = Muted;
         _stats.AutoSize = false;
@@ -196,6 +204,7 @@ public sealed class MainForm : Form
         Controls.Add(_refresh);
         Controls.Add(_openLog);
         Controls.Add(_copyLog);
+        Controls.Add(_lean);
         Controls.Add(_stats);
         Controls.Add(_traffic);
         Controls.Add(_logBox);
@@ -231,6 +240,9 @@ public sealed class MainForm : Form
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "FastGithubWin", "traffic.txt"));
         Profiles.Log = m => AppLog.Write("selector  " + m);
+        // 先按上次的选择钉住档位，再让网络监听去判——否则启动瞬间会有一轮按标准档跑。
+        Profiles.SetForceLean(SettingsLoad()["force_lean"] == "1");
+        UpdateLeanButton();
         HealthStats.Init(System.IO.Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "FastGithubWin", "health.txt"));
@@ -709,6 +721,63 @@ public sealed class MainForm : Form
     }
 
     /// <summary>双击清零（不弹确认框，因为只清统计、不动选路）。</summary>
+    // ------------------------------------------------------------------ 强制省流量档
+
+    private static string SettingsPath => System.IO.Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "FastGithubWin", "settings.txt");
+
+    private static Dictionary<string, string> SettingsLoad()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!File.Exists(SettingsPath)) return map;
+            foreach (var line in File.ReadAllLines(SettingsPath))
+            {
+                var i = line.IndexOf('=');
+                if (i <= 0) continue;
+                map[line[..i].Trim()] = line[(i + 1)..].Trim();
+            }
+        }
+        catch
+        {
+            // 设置文件坏了就用默认值，绝不影响启动
+        }
+        return map;
+    }
+
+    private static void SettingsSave(bool forceLean)
+    {
+        try
+        {
+            var dir = System.IO.Path.GetDirectoryName(SettingsPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.WriteAllText(SettingsPath, "force_lean=" + (forceLean ? "1" : "0") + Environment.NewLine);
+        }
+        catch
+        {
+            // 存不下去也不影响本次运行
+        }
+    }
+
+    private void UpdateLeanButton()
+    {
+        _lean.Text = Profiles.ForceLean ? "省流量档：开" : "省流量档：关";
+        _lean.FlatAppearance.BorderColor = Profiles.ForceLean ? Color.FromArgb(0x38, 0x8B, 0xFD) : Color.FromArgb(0x30, 0x36, 0x3D);
+    }
+
+    private void LeanClick(object sender, EventArgs e)
+    {
+        var on = !Profiles.ForceLean;
+        Profiles.SetForceLean(on);
+        SettingsSave(on);
+        UpdateLeanButton();
+        Log(on
+            ? $"已强制省流量档（{Profiles.LabelOf(Profiles.Current)}）：探测间隔 {WarmScheduler.ActiveIntervalNowMs / 1000} 秒，候选与测速减半"
+            : $"已取消强制省流量档：按网络类型自动判档（当前 {Profiles.LabelOf(Profiles.Current)}）");
+    }
+
     private void OnTrafficReset(object sender, EventArgs e)
     {
         TrafficMeter.Reset();
