@@ -20,24 +20,28 @@ public static class PlainDnsClient
     private const int TimeoutMs = 900;
 
     /// <summary>并发问多家公共 DNS，返回 A 记录并集（失败的那一路直接忽略）。</summary>
-    public static async Task<List<string>> QueryAsync(string host, CancellationToken ct = default)
+    public static Task<List<string>> QueryAsync(string host, CancellationToken ct = default)
+        => QueryAsync(host, DnsCodec.TypeA, ct);
+
+    /// <summary>同 <see cref="QueryAsync(string,CancellationToken)"/>，可指定记录类型（AAAA 用于 IPv6 候选）。</summary>
+    public static async Task<List<string>> QueryAsync(string host, int qtype, CancellationToken ct = default)
     {
         byte[] query;
         try
         {
-            query = DnsCodec.BuildDohQuery(host);
+            query = DnsCodec.BuildDohQuery(host, qtype);
         }
         catch
         {
             return new List<string>();
         }
 
-        var tasks = Servers.Select(s => QueryOneAsync(s, query, ct)).ToArray();
+        var tasks = Servers.Select(s => QueryOneAsync(s, query, qtype, ct)).ToArray();
         var all = await Task.WhenAll(tasks);
         return all.SelectMany(x => x).Distinct().ToList();
     }
 
-    private static async Task<List<string>> QueryOneAsync(string server, byte[] query, CancellationToken ct)
+    private static async Task<List<string>> QueryOneAsync(string server, byte[] query, int qtype, CancellationToken ct)
     {
         try
         {
@@ -49,7 +53,7 @@ public static class PlainDnsClient
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeoutMs);
             var resp = await udp.ReceiveAsync(timeout.Token);
-            return DnsCodec.ParseAAnswers(resp.Buffer);
+            return DnsCodec.ParseAnswers(resp.Buffer, qtype);
         }
         catch
         {

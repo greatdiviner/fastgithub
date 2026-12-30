@@ -10,7 +10,7 @@ public enum Profile
 }
 
 /// <summary>
-/// 两档参数表。与 Android / Linux 逐项一致，改任何一项都要三端同步。
+/// 两档参数表。与 Android / Linux / macOS 逐项一致，改任何一项都要四端同步。
 /// 所有参数只在这里定义，Accelerator / WarmScheduler 只读不写。
 /// </summary>
 public static class Profiles
@@ -52,11 +52,42 @@ public static class Profiles
         ? new[] { "github.com", "api.github.com", "raw.githubusercontent.com" }
         : Domains.WarmHosts;
 
+    // ---- 轮换复验（Windows 1.0.13 / Linux 1.0.12 / macOS 1.0.13 / Android 1.0.20）----
+    // 旧做法：每轮到点就把整池候选全量重探一遍、再给最快的几个各下一遍 32KB 测速。
+    // 已经坐实的结论在几分钟内是稳定的：每轮只需复验首选 + 轮换几条最老的 + 少量探索。
+
+    /// <summary>一条"已坐实"结论可以信多久（超过就安排轮换复验）。</summary>
+    public static int ConfirmTtlMs => IsLean ? 8 * 60_000 : 5 * 60_000;
+
+    /// <summary>每轮最多复验几条已坐实结论（含首选那一条）。</summary>
+    public static int ReverifyPerRound => IsLean ? 3 : 6;
+
+    /// <summary>每轮最多探索几个"还没坐实过"的新候选。</summary>
+    public static int DiscoverPerRound => IsLean ? 1 : 2;
+
+    /// <summary>定量测速结论的有效期：期内不再重复下载 32KB。</summary>
+    public static int RateTtlMs => IsLean ? 15 * 60_000 : 10 * 60_000;
+
+    /// <summary>已坐实数量达到这个数就认为池子够用：探索降到隔轮 1 个，把流量省下来。</summary>
+    public const int DiscoverHealthy = 6;
+
     /// <summary>切换档位；返回是否真的变了。</summary>
     public static bool Set(Profile p)
     {
         if (_current == p) return false;
         _current = p;
         return true;
+    }
+
+    /// <summary>
+    /// 按实测握手时延给出 DNS 应答预算：慢网（RTT 200ms+）里 900ms 连 TCP+TLS+HTTP 都不够，
+    /// 会把真可用的 IP 误判为不可用。慢网放宽（最多 2.5s，仍远小于客户端 5s 重试），快网保持 900ms。
+    /// 只花时间不花字节。
+    /// </summary>
+    public static long AdaptiveBudget(long baseMs, long ewmaMs)
+    {
+        if (ewmaMs <= 0L) return baseMs;
+        var b = 3 * ewmaMs + 400L;
+        return Math.Clamp(b, baseMs, 2500L);
     }
 }

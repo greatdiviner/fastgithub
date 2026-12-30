@@ -112,13 +112,18 @@ public static class DnsCodec
     // ---------------------------------------------------------------- 构造应答
 
     /// <summary>
-    /// 构造应答。只有 qtype==A 时才会填答案；其它类型（AAAA 等）天然是 NODATA（ANCOUNT=0）。
+    /// 构造应答。按 qtype 取地址：A 只接受 4 字节 v4，AAAA 只接受 16 字节 v6；其它类型天然 NODATA。
+    /// （1.0.13 起支持 AAAA，Happy Eyeballs 的服务端一侧。）
     /// </summary>
     public static byte[] BuildResponse(Query q, IReadOnlyList<byte[]> ips, int ttl = 60, int rcode = 0)
     {
-        var useIps = q.QType == TypeA ? ips : Array.Empty<byte[]>();
+        IReadOnlyList<byte[]> useIps;
+        if (q.QType == TypeA) useIps = ips.Where(b => b != null && b.Length == 4).ToList();
+        else if (q.QType == TypeAAAA) useIps = ips.Where(b => b != null && b.Length == 16).ToList();
+        else useIps = Array.Empty<byte[]>();
         var optBytes = q.EdnsPresent ? 11 : 0;
-        var size = 12 + q.QuestionBytes.Length + useIps.Count * 16 + optBytes;
+        var size = 12 + q.QuestionBytes.Length + optBytes;
+        foreach (var ip in useIps) size += 12 + ip.Length;
         var outBuf = new byte[size];
         var p = 0;
 
@@ -140,11 +145,11 @@ public static class DnsCodec
         {
             outBuf[p++] = 0xC0;   // 名字压缩指针 → 指向 offset 12
             outBuf[p++] = 0x0C;
-            W16(outBuf, p, TypeA); p += 2;
+            W16(outBuf, p, q.QType); p += 2;
             W16(outBuf, p, ClassIn); p += 2;
             W32(outBuf, p, (uint)ttl); p += 4;
-            W16(outBuf, p, 4); p += 2;
-            Buffer.BlockCopy(ip, 0, outBuf, p, 4); p += 4;
+            W16(outBuf, p, ip.Length); p += 2;
+            Buffer.BlockCopy(ip, 0, outBuf, p, ip.Length); p += ip.Length;
         }
 
         if (q.EdnsPresent)
@@ -201,7 +206,10 @@ public static class DnsCodec
 
     // -------------------------------------------------------- 从应答中取 A 记录
 
-    public static List<string> ParseAAnswers(byte[] msg)
+    public static List<string> ParseAAnswers(byte[] msg) => ParseAnswers(msg, TypeA);
+
+    /// <summary>按查询类型解析地址记录：A → 4 字节，AAAA → 16 字节。</summary>
+    public static List<string> ParseAnswers(byte[] msg, int qtype = TypeA)
     {
         var result = new List<string>();
         if (msg.Length < 12) return result;
@@ -226,9 +234,19 @@ public static class DnsCodec
             var type = U16(msg, p);
             var rdlen = U16(msg, p + 8);
             var rdata = p + 10;
-            if (type == TypeA && rdlen == 4 && rdata + 4 <= msg.Length)
+            if (qtype == TypeA && type == TypeA && rdlen == 4 && rdata + 4 <= msg.Length)
             {
                 result.Add($"{msg[rdata]}.{msg[rdata + 1]}.{msg[rdata + 2]}.{msg[rdata + 3]}");
+            }
+            else if (qtype == TypeAAAA && type == TypeAAAA && rdlen == 16 && rdata + 16 <= msg.Length)
+            {
+                try
+                {
+                    var raw = new byte[16];
+                    Buffer.BlockCopy(msg, rdata, raw, 0, 16);
+                    result.Add(new System.Net.IPAddress(raw).ToString());
+                }
+                catch { }
             }
             p = rdata + rdlen;
         }
@@ -274,5 +292,16 @@ public static class DnsCodec
         if (!System.Net.IPAddress.TryParse(ip, out var addr)) return null;
         var b = addr.GetAddressBytes();
         return b.Length == 4 ? b : null;
+    }
+
+    /// <summary>按查询类型转 rdata 字节：A 只接受 IPv4，AAAA 只接受 IPv6。</summary>
+    public static byte[] IpToBytes(string ip, int qtype)
+    {
+        if (qtype == TypeA) return IpToBytes(ip);
+        if (qtype != TypeAAAA) return null;
+        if (!System.Net.IPAddress.TryParse(ip, out var addr)) return null;
+        if (addr.AddressFamily != System.Net.Sockets.AddressFamily.InterNetworkV6) return null;
+        var b = addr.GetAddressBytes();
+        return b.Length == 16 ? b : null;
     }
 }

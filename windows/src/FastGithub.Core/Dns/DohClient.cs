@@ -44,7 +44,7 @@ public sealed class DohClient : IDisposable
         var body = DnsCodec.BuildDohQuery(name, qtype);
         var order = Endpoints.OrderBy(_ => _rand.Next()).ToArray();
 
-        var tasks = order.Select(ep => QueryOneAsync(ep, body, ct)).ToArray();
+        var tasks = order.Select(ep => QueryOneAsync(ep, body, qtype, ct)).ToArray();
         var results = await Task.WhenAll(tasks);
 
         var merged = new List<string>();
@@ -59,7 +59,7 @@ public sealed class DohClient : IDisposable
         return merged;
     }
 
-    private async Task<List<string>> QueryOneAsync(string endpoint, byte[] body, CancellationToken ct)
+    private async Task<List<string>> QueryOneAsync(string endpoint, byte[] body, int qtype, CancellationToken ct)
     {
         try
         {
@@ -78,7 +78,7 @@ public sealed class DohClient : IDisposable
 
                 var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
                 received = bytes.Length;
-                return DnsCodec.ParseAAnswers(bytes);
+                return DnsCodec.ParseAnswers(bytes, qtype);
             }
             finally
             {

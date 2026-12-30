@@ -10,6 +10,9 @@ namespace FastGithub.Core;
 /// </summary>
 public sealed class DnsGateway
 {
+    /// <summary>DNS 线程基准预算：必须显著小于客户端常见的 5 秒重试间隔。</summary>
+    public const int DnsBudgetMs = 900;
+
     private readonly Accelerator _accelerator;
     private readonly Func<byte[], byte[]> _forward;
     private readonly Action<string> _log;
@@ -39,25 +42,37 @@ public sealed class DnsGateway
         var host = query.Name.TrimEnd('.').ToLowerInvariant();
         var family = Domains.FamilyOf(host);
 
-        if (family == null)
+        // 非加速域名，或加速域名但问的不是 A/AAAA（如 TXT、HTTPS RR）：原样透传。
+        if (family == null || (query.QType != DnsCodec.TypeA && query.QType != DnsCodec.TypeAAAA))
         {
             var forward = _forward;
             if (forward == null) return null;
             return await Task.Run(() => forward(packet), ct);
         }
 
-        if (query.QType != DnsCodec.TypeA)
-        {
-            // AAAA 及其它类型：明确回 NODATA，让客户端立刻走 A，别去等 IPv6 超时
-            return DnsCodec.BuildResponse(query, Array.Empty<byte[]>(), 60);
-        }
-
-        // 上层真的在问 GitHub：这就是预热该不该跑的判据
+        // 上层真的在问 GitHub：这就是预热该不该跑的判据（A 与 AAAA 都算）
         _accelerator?.NoteDemand();
+
+        var budget = _accelerator == null ? DnsBudgetMs : _accelerator.BudgetFor(DnsBudgetMs);
+
+        if (query.QType == DnsCodec.TypeAAAA)
+        {
+            // Happy Eyeballs（RFC 8305）的服务端一侧：客户端拿到 A 与 AAAA 会自己并行竞速，
+            // 我们只保证每条 AAAA 都是实测坐实过的（最多 2 条）；拿不到就回 NODATA，客户端自然退回 A。
+            var v6 = _accelerator == null
+                ? new List<string>()
+                : await _accelerator.ResolveAAAAWithinAsync(host, budget);
+            var bytes6 = v6.Take(Accelerator.V6MaxAnswers)
+                .Select(ip => DnsCodec.IpToBytes(ip, DnsCodec.TypeAAAA))
+                .Where(b => b != null)
+                .ToList();
+            if (bytes6.Count > 0) _log($"AAAA {host} → {string.Join("/", v6.Take(Accelerator.V6MaxAnswers))}");
+            return DnsCodec.BuildResponse(query, bytes6, 60);
+        }
 
         var ips = _accelerator == null
             ? new List<string>()
-            : await _accelerator.ResolveWithinAsync(host, 1200);
+            : await _accelerator.ResolveWithinAsync(host, budget);
 
         if (ips.Count == 0)
         {
@@ -74,8 +89,8 @@ public sealed class DnsGateway
             return DnsCodec.BuildResponse(query, Array.Empty<byte[]>(), 30);
         }
 
-        // 一次给 4 条 A 记录（已按 /24 错开）：客户端可自行重试，多给两条备胎是零流量的成功率
-        var bytes = ips.Take(4).Select(DnsCodec.IpToBytes).Where(b => b != null).ToList();
+        // 一次给 6 条 A 记录（已按 /24 分组轮转错开）：客户端可自行重试，多给几条备胎是零流量的成功率
+        var bytes = ips.Take(6).Select(ip => DnsCodec.IpToBytes(ip)).Where(b => b != null).ToList();
         return DnsCodec.BuildResponse(query, bytes, 60);
     }
 }
