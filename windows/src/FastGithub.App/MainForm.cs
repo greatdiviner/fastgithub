@@ -396,7 +396,6 @@ public sealed class MainForm : Form
                 return resp == null ? new List<string>() : DnsCodec.ParseAnswers(resp, DnsCodec.TypeAAAA);
             };
             _accel.PublicResolver6 = (h, ct) => FastGithub.Core.Dns.PlainDnsClient.QueryAsync(h, DnsCodec.TypeAAAA, ct);
-            Log($"上游 DNS：{string.Join(", ", _upstream.Servers)}");
             _snapshot = snapshot;
             _running = true;
 
@@ -408,7 +407,7 @@ public sealed class MainForm : Form
             UpdateStats();
             RefreshNetworkSummary();
             StartWarmLoop();
-            Log("加速已启用");
+            Log($"加速：开 mode={Profiles.ModeKey} upstream={string.Join(",", _upstream.Servers)}");
         }
         catch (Exception ex)
         {
@@ -483,7 +482,7 @@ public sealed class MainForm : Form
 
         _busy = false;
         _toggle.Enabled = true;
-        Log("已停止");
+        Log($"加速：关 mode={Profiles.ModeKey}");
     }
 
     // ------------------------------------------------------------------ DNS 处理
@@ -567,8 +566,8 @@ public sealed class MainForm : Form
                 {
                     lastLogged = interval;
                     AppLog.Write(idle < WarmScheduler.ActiveWindowMs
-                        ? $"预热节奏：{WarmScheduler.Describe(interval)}一轮（检测到 GitHub 请求，{Profiles.LabelOf(Profiles.Current)}档）"
-                        : $"空闲 {idle / 60_000} 分钟，预热间隔放宽到 {WarmScheduler.Describe(interval)}");
+                        ? $"预热节奏：{WarmScheduler.Describe(interval)}一轮（检测到 GitHub 请求，mode={Profiles.ModeKey}）"
+                        : $"空闲 {idle / 60_000} 分钟，预热间隔放宽到 {WarmScheduler.Describe(interval)}（mode={Profiles.ModeKey}）");
                 }
 
                 // 过期补刷优先：只刷刚过期的那几个域名，比跑一整套预热域名省得多
@@ -771,11 +770,14 @@ public sealed class MainForm : Form
     {
         var on = !Profiles.ForceLean;
         Profiles.SetForceLean(on);
+        // 关闭时立刻按当前网络重新判一次档（安静模式：不额外打日志），
+        // 这样开关自己那条日志里的 mode 就是真实结果。
+        if (!on) NetworkKindWatcher.Refresh(force: true, quiet: true);
         SettingsSave(on);
         UpdateLeanButton();
         Log(on
-            ? $"已强制省流量档（{Profiles.LabelOf(Profiles.Current)}）：探测间隔 {WarmScheduler.ActiveIntervalNowMs / 1000} 秒，候选与测速减半"
-            : $"已取消强制省流量档：按网络类型自动判档（当前 {Profiles.LabelOf(Profiles.Current)}）");
+            ? $"强制省流量：开 mode={Profiles.ModeKey} interval={WarmScheduler.ActiveIntervalNowMs / 1000}s"
+            : $"强制省流量：关 mode={Profiles.ModeKey}");
     }
 
     private void OnTrafficReset(object sender, EventArgs e)

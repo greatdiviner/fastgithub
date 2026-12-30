@@ -59,7 +59,8 @@ func (d *NetKindDetector) Refresh(force bool) {
 		profile = ProfileLean
 	}
 	switched := SetProfile(profile)
-	decision := fmt.Sprintf("%s|%s|%t", label, profile, ForceLean())
+	// 不把 ForceLean 编进判定键：开关本身已经各打一条日志，这里只管"网络种类/判档"变化。
+	decision := fmt.Sprintf("%s|%s", label, profile)
 	d.mu.Lock()
 	changed := decision != d.lastDecision
 	d.lastDecision = decision

@@ -20,7 +20,8 @@ public static class NetworkKindWatcher
     /// <summary>每 5 秒最多真扫一次网卡：界面每秒刷新，但不能每秒枚举一遍。</summary>
     private const long CheckIntervalMs = 5_000;
 
-    public static void Refresh(bool force = false)
+    /// <param name="quiet">true 表示只同步档位、不打日志（由用户切换开关时自己输出那一条日志）。</param>
+    public static void Refresh(bool force = false, bool quiet = false)
     {
         var now = Environment.TickCount64;
         if (!force && now - _lastCheckAt < CheckIntervalMs) return;
@@ -58,9 +59,11 @@ public static class NetworkKindWatcher
         // 流量记账仍然只分 移动数据 / WiFi 两桶，档位是另一回事。
         var profile = kind == TrafficMeter.NetKind.Mobile ? Profile.Lean : Profile.Standard;
         var switched = Profiles.Set(profile);
-        var decision = $"{label}|{profile}|{(Profiles.ForceLean ? "1" : "0")}";
+        // 不把 ForceLean 编进判定键：开关本身已经各打一条日志，这里只管"网络种类/判档"变化。
+        var decision = $"{label}|{profile}";
         if (decision == _lastDecision) return;
         _lastDecision = decision;
+        if (quiet) return;
         if (switched)
         {
             Profiles.Log($"网络变为{(profile == Profile.Lean ? "计费" : "不限量")}（{label}），探测切到{Profiles.LabelOf(profile)}档");

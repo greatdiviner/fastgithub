@@ -634,12 +634,12 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 		if canConfirm {
 			confirmText = fmt.Sprintf("内容确认 %d", confirmed)
 		}
-		a.log.Infof("%s → %s  [%d 可用，本轮测 %d，%s，%s%s]", host, joinIPs(chosen, 3), len(results), len(probeIPs), confirmText, rateText, borrowText)
+		a.log.Infof("%s → %s  [%d 可用，本轮测 %d，%s，%s%s] mode=%s", host, joinIPs(chosen, 3), len(results), len(probeIPs), confirmText, rateText, borrowText, ProfileKey())
 	} else {
 		// 记负缓存：10 秒内同类查询直接走上游转发，不再重探这一轮。
 		a.setNegative(host)
 		Health.RecordRound(false, false)
-		a.log.Warnf("%s 无可用候选（DoH 与种子池均失败），%d 秒内不重探，直接走上游", host, int(ProfileNegativeTTL().Seconds()))
+		a.log.Warnf("%s 无可用候选（DoH 与种子池均失败），%d 秒内不重探，直接走上游 mode=%s", host, int(ProfileNegativeTTL().Seconds()), ProfileKey())
 	}
 	return chosen
 }

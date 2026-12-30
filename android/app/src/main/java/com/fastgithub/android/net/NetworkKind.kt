@@ -24,7 +24,8 @@ object NetworkKind {
     @Volatile
     private var lastDecision: String? = null
 
-    fun refresh(cm: ConnectivityManager?) {
+    /** @param quiet true 表示只同步档位、不打日志（由用户切换开关时自己输出那一条日志）。 */
+    fun refresh(cm: ConnectivityManager?, quiet: Boolean = false) {
         if (cm == null) return
 
         var cellular = false
@@ -56,9 +57,11 @@ object NetworkKind {
         // 流量记账仍然只分 移动数据 / WiFi 两桶，档位是另一回事，别把两个概念混在一起。
         val profile = if (kind == Kind.MOBILE || metered) Profile.LEAN else Profile.STANDARD
         val switched = Profiles.set(profile)
-        val decision = "$label|${profile.name}|${Profiles.forceLean}"
+        // 不把 forceLean 编进判定键：开关本身已经各打一条日志，这里只管"网络种类/判档"变化。
+        val decision = "$label|${profile.name}"
         if (decision == lastDecision) return
         lastDecision = decision
+        if (quiet) return
         if (switched) {
             AppState.log("网络变为${if (profile == Profile.LEAN) "计费" else "不限量"}（$label），探测切到${profile.label}档")
         } else if (Profiles.forceLean && profile == Profile.STANDARD) {

@@ -50,6 +50,14 @@ func SetForceLean(on bool) {
 	profileMu.Unlock()
 }
 
+// ProfileKey 当前档位的 k=v 键值：日志里统一写 mode=lean / mode=standard。
+func ProfileKey() string {
+	if CurrentProfile() == ProfileLean {
+		return "lean"
+	}
+	return "standard"
+}
+
 // ForceLean 返回是否处于"强制省流量"。
 func ForceLean() bool {
 	profileMu.RLock()

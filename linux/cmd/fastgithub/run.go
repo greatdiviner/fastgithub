@@ -206,13 +206,13 @@ func runForeground(o runOptions) int {
 			log.Infof("已还原 %s", st.Path)
 		}
 	}
-	log.Infof("已停止")
+	log.Infof("加速：关 mode=%s", core.ProfileKey())
 	return 0
 }
 
 func banner(log *core.Logger, o runOptions) {
 	log.Infof("FastGithub for Linux 启动")
-	log.Infof("模式：只接管 DNS（不改 TLS、不做代理、不转发用户流量）")
+	log.Infof("加速：开 mode=%s（只接管 DNS，不改 TLS、不做代理、不转发用户流量）", core.ProfileKey())
 	log.Infof("监听 %s，%s", o.listen, ternary(o.noResolv, "不修改系统 DNS", "将接管系统 DNS"))
 }
 
@@ -325,9 +325,9 @@ func warmLoop(log *core.Logger, accel *core.Accelerator, stop <-chan struct{}) {
 			if interval != lastLogged {
 				lastLogged = interval
 				if interval == core.ActiveInterval() {
-					log.Infof("预热节奏：%s一轮（检测到 GitHub 请求，%s档）", core.WarmIntervalText(interval), core.ProfileLabel(core.CurrentProfile()))
+					log.Infof("预热节奏：%s一轮（检测到 GitHub 请求，mode=%s）", core.WarmIntervalText(interval), core.ProfileKey())
 				} else {
-					log.Infof("空闲 %d 分钟，预热间隔放宽到 %s", int(idle.Minutes()), core.WarmIntervalText(interval))
+					log.Infof("空闲 %d 分钟，预热间隔放宽到 %s（mode=%s）", int(idle.Minutes()), core.WarmIntervalText(interval), core.ProfileKey())
 				}
 			}
 			// 过期补刷优先：只刷刚过期的那几个域名，比跑一整套预热域名省得多

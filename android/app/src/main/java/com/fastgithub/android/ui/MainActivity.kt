@@ -150,9 +150,12 @@ class MainActivity : AppCompatActivity() {
         b.switchLean.setOnCheckedChangeListener { _, checked ->
             Profiles.setForceLean(checked)
             sp.edit().putBoolean("force_lean", checked).apply()
+            // 关闭时立刻按当前网络重新判一次档（安静模式：不额外打日志），
+            // 这样开关自己那条日志里的 mode 就是真实结果，也避免下一拍刷新再补一条。
+            if (!checked) NetworkKind.refresh(getSystemService(ConnectivityManager::class.java), quiet = true)
             AppState.log(
-                if (checked) "已强制省流量档：探测间隔 ${WarmScheduler.activeIntervalNowMs / 1000} 秒，候选与测速减半"
-                else "已取消强制省流量档：按网络类型自动判档（当前 ${Profiles.current.label}）"
+                if (checked) "强制省流量：开 mode=${Profiles.modeKey} interval=${WarmScheduler.activeIntervalNowMs / 1000}s"
+                else "强制省流量：关 mode=${Profiles.modeKey}"
             )
         }
     }

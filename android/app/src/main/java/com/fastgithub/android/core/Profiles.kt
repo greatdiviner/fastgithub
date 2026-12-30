@@ -7,7 +7,7 @@ package com.fastgithub.android.core
  *   代价是排序精度略降、IP 结论更新略慢。
  * - [STANDARD]：不限量的 WiFi / 有线。保持原有强度。
  *
- * 四端（Android / Windows / Linux / macOS）同一张参数表，改任何一项都要四端同步。
+ * 三端（Android / Windows / Linux）同一张参数表，改任何一项都要三端同步。
  */
 enum class Profile(val label: String) {
     LEAN("省流量"),
@@ -21,6 +21,9 @@ object Profiles {
     var current: Profile = Profile.STANDARD
 
     val isLean: Boolean get() = current == Profile.LEAN
+
+    /** 当前档位的 k=v 键值：日志里统一写 mode=lean / mode=standard。 */
+    val modeKey: String get() = if (current == Profile.LEAN) "lean" else "standard"
 
     /**
      * 用户手动"强制省流量"：钉死在省流量档，网络监听判成不限量也不切回去。
@@ -60,7 +63,7 @@ object Profiles {
     val warmHosts: List<String>
         get() = if (isLean) listOf("github.com", "api.github.com", "raw.githubusercontent.com") else Domains.warmHosts
 
-    // ---- 轮换复验（Android 1.0.21 / Windows 1.0.14 / Linux 1.0.13 / macOS 1.0.14）----
+    // ---- 轮换复验（Android 1.0.19 / Linux 1.0.12 / macOS 1.0.13）----
     // 旧做法：每轮到点就把整池候选全量重探一遍、再给最快的几个各下一遍 32KB 测速。
     // 已经坐实的结论在几分钟内是稳定的：每轮只需复验首选 + 轮换几条最老的 + 少量探索。
 

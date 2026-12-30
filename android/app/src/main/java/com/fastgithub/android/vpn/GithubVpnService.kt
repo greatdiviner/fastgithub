@@ -67,7 +67,6 @@ class GithubVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                AppState.log("收到停止指令")
                 teardown()
                 return START_NOT_STICKY
             }
@@ -92,7 +91,6 @@ class GithubVpnService : VpnService() {
 
     private fun startTunnel() {
         upstream.refresh()
-        AppState.log("上游 DNS：${upstream.current().joinToString(",").ifEmpty { "未探测到" }}")
 
         createChannel()
         val notif = buildNotification()
@@ -156,9 +154,9 @@ class GithubVpnService : VpnService() {
                     if (interval != lastLoggedInterval) {
                         lastLoggedInterval = interval
                         AppState.log(if (idle < WarmScheduler.ACTIVE_WINDOW_MS)
-                            "预热节奏：${WarmScheduler.describe(interval)}一轮（检测到 GitHub 请求，${com.fastgithub.android.core.Profiles.current.label}档）"
+                            "预热节奏：${WarmScheduler.describe(interval)}一轮（检测到 GitHub 请求，mode=${com.fastgithub.android.core.Profiles.modeKey}）"
                         else
-                            "空闲 ${idle / 60_000} 分钟，预热间隔放宽到 ${WarmScheduler.describe(interval)}")
+                            "空闲 ${idle / 60_000} 分钟，预热间隔放宽到 ${WarmScheduler.describe(interval)}（mode=${com.fastgithub.android.core.Profiles.modeKey}）")
                     }
                     // 过期补刷优先：只刷刚过期的那几个域名，比跑一整套预热省得多。
                     val stale = accelerator.consumeStaleHosts()
@@ -193,7 +191,7 @@ class GithubVpnService : VpnService() {
         }.also { it.start() }
 
         AppState.setRunning(true)
-        AppState.log("已启用：DNS 接管 $DNS_ADDR:53，其余流量直连")
+        AppState.log("加速：开 mode=${Profiles.modeKey} dns=$DNS_ADDR:53 upstream=${upstream.current().joinToString(",").ifEmpty { "未探测到" }}")
     }
 
     // ------------------------------------------------------------------ 停止
@@ -208,7 +206,7 @@ class GithubVpnService : VpnService() {
         runCatching { tun?.close() }
         tun = null
         AppState.accelerator = null
-        if (AppState.running.value) AppState.log("已停止")
+        if (AppState.running.value) AppState.log("加速：关 mode=${com.fastgithub.android.core.Profiles.modeKey}")
         AppState.setRunning(false)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

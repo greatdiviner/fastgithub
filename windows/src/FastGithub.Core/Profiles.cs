@@ -36,6 +36,9 @@ public static class Profiles
 
     public static string LabelOf(Profile p) => p == Profile.Lean ? "省流量" : "标准";
 
+    /// <summary>当前档位的 k=v 键值：日志里统一写 mode=lean / mode=standard。</summary>
+    public static string ModeKey => Current == Profile.Lean ? "lean" : "standard";
+
     /// <summary>切档位时的日志出口（MainForm 启动时接上 AppLog）。</summary>
     public static Action<string> Log { get; set; } = _ => { };
 

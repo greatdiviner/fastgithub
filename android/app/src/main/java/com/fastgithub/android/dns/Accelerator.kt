@@ -223,7 +223,7 @@ class Accelerator(private val log: (String) -> Unit) {
             if (canConfirm) r.verified else (r.httpCode != null || family.rule == null)
         val alive = results.filter { ok(it) && it.scoreMs > 0 }
         if (alive.isEmpty()) {
-            log("IPv6 全部不可达 $host（候选 ${usable.size} 条），本轮按无 v6 处理")
+            log("IPv6 全部不可达 $host（候选 ${usable.size} 条），本轮按无 v6 处理 mode=${Profiles.modeKey}")
             noteV6Miss()
             storeV6(host, emptyList(), RETRY_TTL_MS)
             return emptyList()
@@ -235,7 +235,7 @@ class Accelerator(private val log: (String) -> Unit) {
             .distinct()
             .take(V6_MAX_ANSWERS)
         storeV6(host, ips, Profiles.ttlMs)
-        log("AAAA $host → ${ips.joinToString("/")}（${usable.size} 候选，${alive.count { it.verified }} 条坐实内容）")
+        log("AAAA $host → ${ips.joinToString("/")}（${usable.size} 候选，${alive.count { it.verified }} 条坐实内容） mode=${Profiles.modeKey}")
         return ips
     }
 
@@ -573,13 +573,13 @@ class Accelerator(private val log: (String) -> Unit) {
             val r0 = results.firstOrNull { it.ip == first }
             val preferredOk = r0 != null && (r0.verified || !canConfirm)
             HealthStats.recordRound(true, preferredOk)
-            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size} 可用，本轮测 ${probeIPs.size}，$confirmText，$rateText$src$borrowText]")
+            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size} 可用，本轮测 ${probeIPs.size}，$confirmText，$rateText$src$borrowText] mode=${Profiles.modeKey}")
             log("  $host 来源：DoH ${fromDoh.size} / 系统 ${fromSystem.size} / 公共 ${fromPublic.size} / 池 ${pool.snapshot(family).size}")
         } else {
             // 记负缓存：10 秒内同类查询直接走"回退上游"，不再重探这一轮。
             negatives[host] = System.currentTimeMillis()
             HealthStats.recordRound(false, false)
-            log("$host 无可用候选（DoH ${fromDoh.size} / 上游 ${fromSystem.size} / 池 ${pool.snapshot(family).size}），${Profiles.negativeMs / 1000} 秒内不重探，直接走上游")
+            log("$host 无可用候选（DoH ${fromDoh.size} / 上游 ${fromSystem.size} / 池 ${pool.snapshot(family).size}），${Profiles.negativeMs / 1000} 秒内不重探，直接走上游 mode=${Profiles.modeKey}")
         }
         return chosen
     }

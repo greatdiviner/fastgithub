@@ -359,7 +359,7 @@ public sealed class Accelerator : IDisposable
 
         if (prev.Count == 0)
         {
-            // 冷启动：先只探第一批（标准 8 / 省流量 4）。DNS 一次只回 6 条，
+            // 冷启动：先只探第一批（标准 12 / 省流量 6）。DNS 一次只回 6 条，
             // 探到 6 条坐实就够用；不够再补第二批，剩下的交给后续轮次的探索。
             foreach (var ip in usable.Take(Profiles.ColdStartBatch)) AddProbe(ip, true);
         }
@@ -526,7 +526,7 @@ public sealed class Accelerator : IDisposable
             var firstIp = chosen[0];
             var r0 = results.FirstOrDefault(r => r.Ip == firstIp);
             HealthStats.RecordRound(true, r0 != null && (r0.Verified || !canConfirm));
-            _log($"{host} → {string.Join("/", chosen.Take(3))}  [{results.Count} 可用，本轮测 {probeIPs.Count}，{confirmText}，{rateText}{borrowText}]");
+            _log($"{host} → {string.Join("/", chosen.Take(3))}  [{results.Count} 可用，本轮测 {probeIPs.Count}，{confirmText}，{rateText}{borrowText}] mode={Profiles.ModeKey}");
             _log($"  {host} 来源：DoH {fromDoh.Count} / 系统 {fromSystem.Count} / 公共 {fromPublic.Count} / 池 {Pool.Snapshot(family).Count}");
         }
         else
@@ -534,7 +534,7 @@ public sealed class Accelerator : IDisposable
             // 记负缓存：10 秒内同类查询直接走上游转发，不再重探这一轮。
             _negatives[host] = Now;
             HealthStats.RecordRound(false, false);
-            _log($"{host} 无可用候选（DoH 与种子池均失败），{Profiles.NegativeMs / 1000} 秒内不重探，直接走上游");
+            _log($"{host} 无可用候选（DoH 与种子池均失败），{Profiles.NegativeMs / 1000} 秒内不重探，直接走上游 mode={Profiles.ModeKey}");
         }
         return chosen;
     }
@@ -714,7 +714,7 @@ public sealed class Accelerator : IDisposable
             .Take(V6MaxAnswers)
             .ToList();
         StoreV6(host, ips, Profiles.TtlMs);
-        _log($"AAAA {host} → {string.Join("/", ips)}（{usable.Count} 候选，{alive.Count(r => r.Verified)} 条坐实内容）");
+        _log($"AAAA {host} → {string.Join("/", ips)}（{usable.Count} 候选，{alive.Count(r => r.Verified)} 条坐实内容） mode={Profiles.ModeKey}");
         return ips;
     }
 
