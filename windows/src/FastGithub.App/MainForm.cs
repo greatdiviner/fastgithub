@@ -242,6 +242,11 @@ public sealed class MainForm : Form
         Log("应用启动 v" + AppVersion());
         Log($"日志文件：{AppLog.FilePath}");
         _accel = new Accelerator(msg => AppLog.Write("selector  " + msg));
+        var dataDir = System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FastGithubWin");
+        _accel.SetPoolCachePath(System.IO.Path.Combine(dataDir, "pool-cache.json"));
+        _accel.SetMetaEtagFile(System.IO.Path.Combine(dataDir, "meta-etag.txt"));
 
         _ = RestoreLeftoverAsync();
     }
@@ -371,6 +376,14 @@ public sealed class MainForm : Form
                 return resp == null ? new List<string>() : DnsCodec.ParseAAnswers(resp);
             };
             _accel.PublicResolver = (h, ct) => FastGithub.Core.Dns.PlainDnsClient.QueryAsync(h, ct);
+            // IPv6 通道（AAAA）与 v4 同口径：系统解析器 + public 明文 53，按需探测
+            _accel.SystemResolver6 = async (h, ct) =>
+            {
+                var q = DnsCodec.BuildDohQuery(h, DnsCodec.TypeAAAA);
+                var resp = await Task.Run(() => _upstream.Forward(q), ct);
+                return resp == null ? new List<string>() : DnsCodec.ParseAnswers(resp, DnsCodec.TypeAAAA);
+            };
+            _accel.PublicResolver6 = (h, ct) => FastGithub.Core.Dns.PlainDnsClient.QueryAsync(h, DnsCodec.TypeAAAA, ct);
             Log($"上游 DNS：{string.Join(", ", _upstream.Servers)}");
             _snapshot = snapshot;
             _running = true;
@@ -495,7 +508,7 @@ public sealed class MainForm : Form
         NetworkKindWatcher.Refresh(force: true);
         if (IsDisposed || !_running || _accel == null) return;
 
-        Log("检测到网络变化，作废旧选路并重新测试");
+        Log("检测到网络变化，作废旧选路并重新测速");
         try
         {
             var fresh = WindowsDns.CurrentUpstreams(_snapshot?.Adapters);
