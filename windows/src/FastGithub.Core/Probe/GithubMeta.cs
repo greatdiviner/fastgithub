@@ -22,6 +22,9 @@ public sealed class GithubMeta
         _http.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
     }
 
+    /// <summary>/meta 的请求行与头部（Accept / UA / Host）估算值。</summary>
+    private const int MetaReqOverhead = 260;
+
     /// <summary>内部节流：真实同步间隔 ≥ 6 小时。</summary>
     public async Task<bool> SyncAsync(IpPool pool, bool force = false, Action<string> log = null, CancellationToken ct = default)
     {
@@ -30,6 +33,8 @@ public sealed class GithubMeta
         try
         {
             var json = await _http.GetStringAsync("https://api.github.com/meta", ct);
+            // /meta 的响应体就是几 KB 的网段表，同步一次记一次
+            TrafficMeter.Add(MetaReqOverhead + json.Length);
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
 

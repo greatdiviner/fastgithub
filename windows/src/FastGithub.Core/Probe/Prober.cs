@@ -130,6 +130,10 @@ public sealed class Prober
                     // HEAD / POST 这类没有可比对内容的族：状态行通过即视为坐实
                     verified = spec.Needles == null || ContainsAny(result.Body, spec.Needles);
                 }
+
+                // 证书必须"是给这个域名的"：只验链会被装根证书的企业/运营商代理骗过去，
+                // 内容指纹能拦网页，却拦不住 API 的 JSON。核 SAN 不花流量。
+                if (verified && !SanMatchesHost(ssl, host)) verified = false;
                 // code == null 表示连状态行都没读到（超时/对端不按 HTTP 应答）→ 降级为 TLS 可用
             }
 
@@ -151,6 +155,73 @@ public sealed class Prober
     /// 因为我们连的是 IP、用 host 做 SNI，域名不匹配是预期行为；
     /// 真正的域名校验由用户的浏览器/客户端完成，本程序从不参与 TLS。
     /// </summary>
+    /// <summary>
+    /// 证书的 SAN 是否包含目标域名（支持 *. 一级通配）。
+    /// 拿不到证书时返回 true：没有证据说它不对，就不该因此降级——这条只用来"发现"可疑连接。
+    /// </summary>
+    /// <summary>这一族有没有内容指纹（有才可能"坐实"；RAW/ASSETS/PAGES 只验 TLS）。</summary>
+    public static bool CanConfirm(Family family)
+    {
+        var spec = SpecOf(family);
+        return spec?.Needles != null && spec.Needles.Length > 0;
+    }
+
+    private static bool SanMatchesHost(SslStream ssl, string host)
+    {
+        X509Certificate2 cert;
+        try
+        {
+            cert = ssl.RemoteCertificate as X509Certificate2
+                   ?? new X509Certificate2(ssl.RemoteCertificate);
+        }
+        catch
+        {
+            return true;
+        }
+
+        var target = host.ToLowerInvariant();
+        // 完整枚举 SAN；退化成 GetNameInfo 只能拿到一个名字，会误判多域名证书
+        var names = new List<string>();
+        try
+        {
+            foreach (var ext in cert.Extensions)
+            {
+                if (ext is X509SubjectAlternativeNameExtension sanExt)
+                {
+                    foreach (var n in sanExt.EnumerateDnsNames()) names.Add(n);
+                }
+            }
+        }
+        catch
+        {
+            names.Clear();
+        }
+        if (names.Count == 0)
+        {
+            try { names.Add(cert.GetNameInfo(X509NameType.DnsName, false)); } catch { return true; }
+        }
+
+        try
+        {
+            foreach (var san in names)
+            {
+                var v = san.Trim().ToLowerInvariant();
+                if (v.Length == 0) continue;
+                if (v == target) return true;
+                if (v.StartsWith("*."))
+                {
+                    var suffix = v.Substring(1);
+                    if (target.EndsWith(suffix) && target.IndexOf('.') == target.Length - suffix.Length) return true;
+                }
+            }
+        }
+        catch
+        {
+            return true;
+        }
+        return false;
+    }
+
     private static bool ValidateCertificate(object sender, X509Certificate certificate, X509Chain chain, SslPolicyErrors errors)
     {
         if (errors == SslPolicyErrors.None) return true;
@@ -220,14 +291,20 @@ public sealed class Prober
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         cts.CancelAfter(timeoutMs);
+
+        // 这一轮真实收发的字节数：任何早退都要计入，请求发出去流量就已经花掉了
+        var sent = 0;
+        var received = 0;
         try
         {
             var reqBytes = Encoding.ASCII.GetBytes(sb.ToString());
             await ssl.WriteAsync(reqBytes, cts.Token);
             await ssl.FlushAsync(cts.Token);
+            sent += reqBytes.Length;
 
             var line = await ReadLineAsync(ssl, 1024, cts.Token);
             if (line == null) return new HttpProbe(null, null, 0, 0);
+            received += line.Length + 2;
 
             // 形如 "HTTP/1.1 200 OK"
             var parts = line.Split(' ');
@@ -245,6 +322,7 @@ public sealed class Prober
                 headerBytes += l.Length + 2;
                 if (l.Length == 0) break;
             }
+            received += headerBytes;
 
             // 读到 bodyCap 字节或 bodyReadMs 用完就放手（服务端忽略 Range 时也不会拖全量）。
             // 同时统计“字节数 / 耗时”，这就是这一轮的实测吞吐。
@@ -274,12 +352,17 @@ public sealed class Prober
                 }
             }
             swRate.Stop();
+            received += total;
 
             return new HttpProbe(code, Encoding.UTF8.GetString(head.ToArray()), total, (int)Math.Max(swRate.ElapsedMilliseconds, 1));
         }
         catch
         {
             return new HttpProbe(null, null, 0, 0);
+        }
+        finally
+        {
+            TrafficMeter.Add(sent + received);
         }
     }
 
