@@ -93,7 +93,8 @@ fastgithub selftest                 # 离线自检，不联网、不改系统配
 - **为什么候选要三路取并集**：国内 DoH 对 `raw.githubusercontent.com`、`objects.githubusercontent.com` 这类域名经常返回空或被污染；三路并发（预算 900ms，按时延 EWMA 最多放宽到 2.5s）才不会漏地址。
 - **假边缘过滤**：除了验证书链与 SAN，还按族做 HTTP 校验（首页 / `api/rate_limit` / `codeload` 的 zip 路径 / uploads），并核对响应体指纹；RAW / ASSETS / PAGES 只验 TLS+SAN。
 - **IPv6 / Happy Eyeballs**：只有客户端来问 AAAA 才按需探 v6（每源 3 条、上限 6 条，同一套四段校验），最多回 2 条坐实地址，坐不实就回 NODATA 让客户端退回 IPv4；v6 不进预热循环，连续两轮全灭全局熔断 30 分钟，换网立即解除。
-- **其它查询**（PTR / MX / TXT 等）原样转发上游。
+- **SVCB / HTTPS 记录（qtype 64 / 65）本地抑制**：加速域名的这两类记录一律回 NODATA、不转发。明文 53 上的注入常见形态是"给 HTTPS 查询塞一条 A 记录"，浏览器按 SVCB 解析那 4 字节后 ALPN 变垃圾，整条解析直接以 `net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN` 失败——A 记录明明可用也打不开。真记录同样有害（`ipv4hint` 拽回真实地址、`ECH` 过不去、`alpn=h3` 诱发注定失败的 QUIC），与"DNS 层选 IP、不碰 TLS"冲突。
+- **其它查询**（PTR / MX / TXT 等）原样转发上游，但转发回来的应答必须区段自洽（ID、QR、opcode、question 逐字一致，answer 类型只能是查询类型本身或 CNAME / DNAME / RRSIG）；一直读到超时取第一条自洽包，全失败回 `SERVFAIL` 让客户端立刻换路。
 
 ## 4. 省流量：两档参数表
 
@@ -191,6 +192,7 @@ macos/     macOS 版（Go，launchd + /etc/resolver）；构建时由 sync-core.
 
 | 版本（Android / Windows / Linux / macOS） | 内容 |
 | --- | --- |
+| 1.0.26 ×4（四端首次统一） | 修复 `net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN`：加速域名的 SVCB/HTTPS 记录本地抑制为 NODATA、转发应答严格区段自洽校验、上游全失败回 SERVFAIL；新增 DNS 加固回归用例 |
 | 1.0.25 / 1.0.18 / 1.0.18 / 1.0.19 | 把「被限流」和「IP 坏了」分开：限流退避与回退顺序、标准档降压力（候选 16、测速 3×24KB、复验 4、探索 1、冷启动 6、活跃 90 秒）、节奏抖动 ±15%、测速结论跨域名复用；Linux / macOS 补齐漏同步的两处（活跃间隔 90 秒、限流期回退顺序）并统一 AAAA 日志的 `mode=` |
 | 1.0.24 / 1.0.17 / 1.0.16 / 1.0.17 | 移动网络锁定省流量档、WiFi 下可选（Android 开关 / Windows「WiFi 省流」按钮 / Linux、macOS `--force-lean`） |
 | 1.0.23 / 1.0.16 / 1.0.15 / 1.0.16 | 开关切换各一条日志，探测日志统一带 `mode=` 键值 |

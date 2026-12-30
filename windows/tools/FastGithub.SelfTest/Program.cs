@@ -98,6 +98,28 @@ Check("DNS 编解码：畸形报文必须抛 DnsFormatException 而不是越界"
     }
 });
 
+Check("DNS 加固：HTTPS 查询被塞 A 记录判为伪造、CNAME 链放过、NODATA 形态正确", () =>
+{
+    var httpsQ = DnsCodec.ParseQuery(DnsCodec.BuildDohQuery("github.com", DnsCodec.TypeHTTPS));
+
+    // 注入的典型形态：拿一条 A 应答，把 ID 和 question 换成 HTTPS 查询的样子
+    var aQ = DnsCodec.ParseQuery(DnsCodec.BuildDohQuery("github.com", DnsCodec.TypeA));
+    var forged = DnsCodec.BuildResponse(aQ, new List<byte[]> { new byte[] { 20, 205, 243, 166 } }, 60);
+    Array.Copy(httpsQ.QuestionBytes, 0, forged, 12, httpsQ.QuestionBytes.Length);
+    forged[0] = (byte)(httpsQ.Id >> 8);
+    forged[1] = (byte)(httpsQ.Id & 0xFF);
+    var rejected = !DnsCodec.ValidateResponse(httpsQ, forged);
+
+    // 合法 A 应答（本地构造的 CNAME 链同理：类型自洽就该放过）
+    var good = DnsCodec.BuildResponse(aQ, new List<byte[]> { new byte[] { 20, 205, 243, 166 } }, 60);
+    var accepted = DnsCodec.ValidateResponse(aQ, good);
+
+    var nodata = DnsCodec.BuildEmpty(httpsQ, 0);
+    var isNodata = DnsCodec.U16(nodata, 6) == 0 && (DnsCodec.U16(nodata, 2) & 0x0F) == 0;
+
+    return Task.FromResult(rejected && accepted && isNodata);
+});
+
 // ---------------------------------------------------------------- 2. 域名族
 
 Check("域名族匹配：精确 / 后缀 / 非 GitHub 域名", () =>

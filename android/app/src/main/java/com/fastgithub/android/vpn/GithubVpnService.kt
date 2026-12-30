@@ -235,8 +235,21 @@ class GithubVpnService : VpnService() {
         // 非加速域名，或加速域名但问的不是 A/AAAA（如 TXT、HTTPS RR）：原样透传。
         val isA = q.qtype == DnsCodec.TYPE_A
         val isAAAA = q.qtype == DnsCodec.TYPE_AAAA
+        val isAlpnMeta = q.qtype == DnsCodec.TYPE_HTTPS || q.qtype == DnsCodec.TYPE_SVCB
+
+        // 加速域名的 SVCB/HTTPS 记录：本地回 NODATA，绝不转发。
+        // 两条记录里装的是 ALPN、ipv4hint、ECH——三样都和我们"DNS 层选 IP、不碰 TLS"的前提冲突：
+        //   * 明文 53 上被注入的应答常常是"一条 A 记录塞进 HTTPS 查询"，Chrome 按 SVCB 解析后
+        //     ALPN 变成垃圾，整条解析以 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN 失败（A 可用也打不开）；
+        //   * 就算拿到真记录，ipv4hint 会把客户端拽回真实（可能被封的）地址，ECH 在链路上也过不去。
+        // 回 NODATA 等于告诉客户端"这个域名没有 HTTPS 记录"，它会老老实实用我们给的 A/AAAA。
+        if (family != null && isAlpnMeta) {
+            noteAlpnSuppressed(host)
+            return DnsCodec.buildEmpty(q)
+        }
         if (family == null || (!isA && !isAAAA)) {
-            return upstream.forward(query)
+            // 校验过的转发；上游全挂 / 只收到伪造包时回 SERVFAIL，让客户端立刻换路而不是干等。
+            return upstream.forward(query) ?: DnsCodec.buildEmpty(q, rcode = SERVFAIL)
         }
         // 上层真的在问 GitHub：这就是预热该不该跑的判据
         accelerator.noteDemand()
@@ -252,12 +265,22 @@ class GithubVpnService : VpnService() {
         val ips = runBlocking { accelerator.resolveWithin(host, accelerator.budgetFor(DNS_BUDGET_MS)) }
         if (ips.isEmpty()) {
             AppState.log("$host 暂无可用 IP，回退上游")
-            return upstream.forward(query)
+            return upstream.forward(query) ?: DnsCodec.buildEmpty(q, rcode = SERVFAIL)
         }
 
         val bytes = ips.take(MAX_ANSWERS).mapNotNull { DnsCodec.ipToBytes(it) }
-        if (bytes.isEmpty()) return upstream.forward(query)
+        if (bytes.isEmpty()) return upstream.forward(query) ?: DnsCodec.buildEmpty(q, rcode = SERVFAIL)
         return DnsCodec.buildResponse(q, bytes, ttl = TTL_SEC)
+    }
+
+    /** 同一个会话只打一条：抑制是常态，不必每次查询刷一行日志。 */
+    private val alpnSuppressed = java.util.concurrent.atomic.AtomicLong(0)
+
+    private fun noteAlpnSuppressed(host: String) {
+        val n = alpnSuppressed.incrementAndGet()
+        if (n == 1L) {
+            AppState.log("SVCB/HTTPS 记录本地抑制（NODATA）$host；避免伪造 ALPN 触发 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN")
+        }
     }
 
     // ------------------------------------------------------------ 通知与渠道
@@ -299,6 +322,9 @@ class GithubVpnService : VpnService() {
 
     companion object {
         const val DNS_ADDR = "10.111.111.1"
+
+        /** DNS rcode：上游全部失败时回这个，客户端会立刻失败并尝试其他解析器。 */
+        const val SERVFAIL = 2
         const val TUN_ADDR = "10.111.111.2"
 
         private const val ACTION_START = "com.fastgithub.android.START"

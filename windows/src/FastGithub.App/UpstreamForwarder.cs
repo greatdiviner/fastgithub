@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Sockets;
 
+using FastGithub.Core.Dns;
+
 namespace FastGithub.App;
 
 /// <summary>
@@ -55,17 +57,33 @@ public sealed class UpstreamForwarder
                 };
                 socket.SendTo(query, new IPEndPoint(addr, 53));
 
+                // 同一个 socket 上可能先到伪造包、后到真包：一直读到超时，挑第一条自洽的。
+                // ID 只能挡离路线注入；在路线注入能镜像 ID，靠 DnsCodec.ValidateResponse 的区段自洽挡
+                // （典型伪造形态：给 HTTPS 查询塞一条 A 记录）。
+                DnsCodec.Query parsed = null;
+                try { parsed = DnsCodec.ParseQuery(query); } catch { }
+
                 var buffer = new byte[4096];
-                EndPoint from = new IPEndPoint(IPAddress.Any, 0);
-                var n = socket.ReceiveFrom(buffer, ref from);
-                if (n < 12) continue;
-
-                // 事务 ID 必须对得上，避免把别的查询的应答塞回去
-                if (buffer[0] != query[0] || buffer[1] != query[1]) continue;
-
-                var response = new byte[n];
-                Buffer.BlockCopy(buffer, 0, response, 0, n);
-                return response;
+                var deadline = Environment.TickCount64 + timeoutMs;
+                while (Environment.TickCount64 < deadline)
+                {
+                    EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                    int n;
+                    try
+                    {
+                        n = socket.ReceiveFrom(buffer, ref from);
+                    }
+                    catch (SocketException)
+                    {
+                        break;
+                    }
+                    if (n < 12) continue;
+                    if (buffer[0] != query[0] || buffer[1] != query[1]) continue;
+                    var response = new byte[n];
+                    Buffer.BlockCopy(buffer, 0, response, 0, n);
+                    if (parsed == null || DnsCodec.ValidateResponse(parsed, response)) return response;
+                }
+                continue;
             }
             catch (SocketException e)
             {

@@ -27,6 +27,17 @@ public sealed class DnsGateway
         _log = log ?? (_ => { });
     }
 
+    private int _alpnSuppressed;
+
+    /// <summary>同一个会话只打一条：抑制是常态，逐条输出只会把日志刷满。</summary>
+    private void NoteAlpnSuppressed(string host)
+    {
+        if (System.Threading.Interlocked.Increment(ref _alpnSuppressed) == 1)
+        {
+            _log($"SVCB/HTTPS 记录本地抑制（NODATA）{host}；避免伪造 ALPN 触发 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN");
+        }
+    }
+
     public async Task<byte[]> HandleAsync(byte[] packet, CancellationToken ct = default)
     {
         DnsCodec.Query query;
@@ -42,12 +53,27 @@ public sealed class DnsGateway
         var host = query.Name.TrimEnd('.').ToLowerInvariant();
         var family = Domains.FamilyOf(host);
 
-        // 非加速域名，或加速域名但问的不是 A/AAAA（如 TXT、HTTPS RR）：原样透传。
+        var isAlpnMeta = query.QType == DnsCodec.TypeHTTPS || query.QType == DnsCodec.TypeSVCB;
+
+        // 加速域名的 SVCB/HTTPS 记录：本地回 NODATA，绝不转发。
+        // 这两条记录里装的是 ALPN、ipv4hint、ECH——三样都和我们"DNS 层选 IP、不碰 TLS"的前提冲突：
+        //   * 明文 53 上被注入的应答常常是"一条 A 记录塞进 HTTPS 查询"，浏览器按 SVCB 解析后
+        //     ALPN 变成垃圾，整条解析以 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN 失败（A 可用也打不开）；
+        //   * 就算拿到真记录，ipv4hint 会把客户端拽回真实（可能被封的）地址，ECH 在链路上也过不去。
+        // 回 NODATA 等于告诉客户端"这个域名没有 HTTPS 记录"，它会老老实实用我们给的 A/AAAA。
+        if (family != null && isAlpnMeta)
+        {
+            NoteAlpnSuppressed(host);
+            return DnsCodec.BuildEmpty(query);
+        }
+
+        // 非加速域名，或加速域名但问的不是 A/AAAA（如 TXT）：转发（应答已在转发层做过自洽校验）。
         if (family == null || (query.QType != DnsCodec.TypeA && query.QType != DnsCodec.TypeAAAA))
         {
             var forward = _forward;
-            if (forward == null) return null;
-            return await Task.Run(() => forward(packet), ct);
+            if (forward == null) return DnsCodec.BuildEmpty(query, 2);   // SERVFAIL：让客户端立刻换路
+            var forwarded = await Task.Run(() => forward(packet), ct);
+            return forwarded ?? DnsCodec.BuildEmpty(query, 2);
         }
 
         // 上层真的在问 GitHub：这就是预热该不该跑的判据（A 与 AAAA 都算）
@@ -85,8 +111,8 @@ public sealed class DnsGateway
                 _log($"{host} 无可用 IP，原样转发上游");
                 return upstream;
             }
-            _log($"{host} 无可用 IP 且上游不可用，返回空应答");
-            return DnsCodec.BuildResponse(query, Array.Empty<byte[]>(), 30);
+            _log($"{host} 无可用 IP 且上游不可用，返回 SERVFAIL");
+            return DnsCodec.BuildEmpty(query, 2);
         }
 
         // 一次给 6 条 A 记录（已按 /24 分组轮转错开）：客户端可自行重试，多给几条备胎是零流量的成功率

@@ -9,6 +9,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -228,6 +230,21 @@ func ternary(c bool, a, b string) string {
 //	非加速域名 / 非 A·AAAA 查询 → 原样转发上游
 //	加速域名的 AAAA          → 坐实过的 v6 地址（最多 2 条）；拿不到就 NODATA
 //	加速域名的 A              → 选路结果（最多 6 条，全部按 /24 分组轮转错开）
+//
+// alpnSuppressed 记录本进程抑制了多少次 SVCB/HTTPS 查询；同一个值只打第一条日志，
+// 因为抑制是常态（每个域名每次解析都会问一次），逐条输出只会把日志刷满。
+var alpnSuppressed struct {
+	once sync.Once
+	n    atomic.Uint64
+}
+
+func noteAlpnSuppressed(log *core.Logger, host string) {
+	alpnSuppressed.n.Add(1)
+	alpnSuppressed.once.Do(func() {
+		log.Infof("SVCB/HTTPS 记录本地抑制（NODATA）%s；避免伪造 ALPN 触发 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN", host)
+	})
+}
+
 func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Upstream) server.Handler {
 	return func(query []byte) []byte {
 		q, err := core.ParseQuery(query)
@@ -240,11 +257,23 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 
 		isA := q.QType == core.TypeA
 		isAAAA := q.QType == core.TypeAAAA
+		isAlpnMeta := q.QType == core.TypeHTTPS || q.QType == core.TypeSVCB
+
+		// 加速域名的 SVCB/HTTPS 记录：本地回 NODATA，绝不转发。
+		// 这两条记录里装的是 ALPN、ipv4hint、ECH——三样都和我们"DNS 层选 IP、不碰 TLS"的前提冲突：
+		//   * 明文 53 上被注入的应答常常是"一条 A 记录塞进 HTTPS 查询"，浏览器按 SVCB 解析后
+		//     ALPN 变成垃圾，整条解析以 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN 失败（A 可用也打不开）；
+		//   * 就算拿到真记录，ipv4hint 会把客户端拽回真实（可能被封的）地址，ECH 在链路上也过不去。
+		// 回 NODATA 等于告诉客户端"这个域名没有 HTTPS 记录"，它会老老实实用我们给的 A/AAAA。
+		if fam != "" && isAlpnMeta {
+			noteAlpnSuppressed(log, host)
+			return core.BuildEmpty(q, 0)
+		}
 		if fam == "" || (!isA && !isAAAA) {
 			resp, err := upstream.Forward(query, upstreamWait)
 			if err != nil {
 				log.Debugf("上游转发失败 %s：%v", host, err)
-				return nil
+				return core.BuildEmpty(q, core.RCodeSERVFAIL)
 			}
 			return resp
 		}
@@ -273,7 +302,7 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 			log.Warnf("%s 暂无可用 IP，回退上游", host)
 			resp, err := upstream.Forward(query, upstreamWait)
 			if err != nil {
-				return nil
+				return core.BuildEmpty(q, core.RCodeSERVFAIL)
 			}
 			return resp
 		}

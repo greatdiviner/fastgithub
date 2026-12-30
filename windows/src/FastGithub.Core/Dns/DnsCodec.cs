@@ -16,6 +16,12 @@ public static class DnsCodec
 {
     public const int TypeA = 1;
     public const int TypeAAAA = 28;
+    public const int TypeCNAME = 5;
+    public const int TypeDNAME = 39;
+    public const int TypeRRSIG = 46;
+    /// <summary>SVCB / HTTPS：ALPN、ipv4hint、ECH 都挂在这两条记录里。</summary>
+    public const int TypeSVCB = 64;
+    public const int TypeHTTPS = 65;
     public const int TypeOpt = 41;
     public const int ClassIn = 1;
 
@@ -162,6 +168,72 @@ public static class DnsCodec
         }
 
         return outBuf;
+    }
+
+    /// <summary>
+    /// 本地"这个类型没有记录"应答（NODATA）：question 原样回显、ANCOUNT=0。
+    /// rcode=0 用于 SVCB/HTTPS 抑制，rcode=2（SERVFAIL）用于上游全挂时让客户端立刻换路。
+    /// </summary>
+    public static byte[] BuildEmpty(Query q, int rcode = 0) =>
+        BuildResponse(q, Array.Empty<byte[]>(), 0, rcode);
+
+    /// <summary>
+    /// 判断 resp 是不是"对 q 的应答"，而不是路上塞进来的伪造包。
+    /// 明文 53 的注入分两层：离路线靠猜事务 ID（ID + question 比对即可挡），在路线能镜像 ID，
+    /// 只能靠区段自洽挡——应答的每条 RR 必须是查询类型本身，或 CNAME/DNAME/RRSIG 这类合法中继。
+    /// "给 HTTPS 查询塞 A 记录"正是靠这一条拦下的（浏览器会把 A 的 rdata 当 SVCB 解析，
+    /// ALPN 变成垃圾，整条解析以 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN 失败）。
+    /// </summary>
+    public static bool ValidateResponse(Query q, byte[] resp)
+    {
+        if (q == null || resp == null || resp.Length < 12) return false;
+        if (U16(resp, 0) != q.Id) return false;
+        var flags = U16(resp, 2);
+        if ((flags & 0x8000) == 0) return false;       // 不是应答
+        if ((flags & 0x7800) != 0) return false;       // opcode 不是 QUERY
+        if (U16(resp, 4) < 1) return false;            // 没有 question
+        var rcode = flags & 0x000F;
+        if (rcode != 0 && rcode != 3) return false;    // FORMERR/REFUSED/NOTIMP 视作上游不可用
+
+        var p = 12;
+        var name = new System.Text.StringBuilder();
+        try
+        {
+            while (true)
+            {
+                if (p >= resp.Length) return false;
+                var l = resp[p]; p++;
+                if (l == 0) break;
+                if ((l & 0xC0) != 0 || p + l > resp.Length) return false;
+                if (name.Length > 0) name.Append('.');
+                name.Append(System.Text.Encoding.ASCII.GetString(resp, p, l));
+                p += l;
+            }
+            if (p + 4 > resp.Length) return false;
+        }
+        catch { return false; }
+
+        if (!string.Equals(name.ToString(), q.Name, StringComparison.OrdinalIgnoreCase)) return false;
+        if (U16(resp, p) != q.QType || U16(resp, p + 2) != ClassIn) return false;
+        p += 4;
+
+        var an = U16(resp, 6);
+        try
+        {
+            while (an > 0 && p < resp.Length)
+            {
+                p = SkipName(resp, p, resp.Length);
+                if (p + 10 > resp.Length) return false;
+                var type = U16(resp, p);
+                var rdlen = U16(resp, p + 8);
+                p += 10 + rdlen;
+                if (p > resp.Length) return false;
+                if (type != q.QType && type != TypeCNAME && type != TypeDNAME && type != TypeRRSIG) return false;
+                an--;
+            }
+        }
+        catch { return false; }
+        return true;
     }
 
     /// <summary>构造一条 DoH 查询报文（含 EDNS0）。</summary>

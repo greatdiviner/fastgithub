@@ -5,6 +5,8 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	"github.com/greatdiviner/fastgithub/linux/internal/core"
 )
 
 // Upstream 把非加速域名原样转发给"真实的"上游 DNS。
@@ -59,18 +61,30 @@ func (u *Upstream) Forward(query []byte, timeout time.Duration) ([]byte, error) 
 			last = err
 			continue
 		}
+		// 同一个 socket 上可能先到伪造包、后到真包：一直读到超时，挑第一条自洽的。
+		// 伪造包（尤其是"给 HTTPS 查询塞 A 记录"这种）会在 ValidateResponse 里被拒。
+		var q *core.Query
+		if parsed, perr := core.ParseQuery(query); perr == nil {
+			q = parsed
+		}
 		buf := make([]byte, 4096)
-		nread, err := conn.Read(buf)
+		for {
+			nread, err := conn.Read(buf)
+			if err != nil {
+				last = err
+				break
+			}
+			if nread < 12 {
+				last = errors.New("short upstream response")
+				continue
+			}
+			if q == nil || core.ValidateResponse(q, buf[:nread]) {
+				conn.Close()
+				return buf[:nread], nil
+			}
+			last = errors.New("unexpected upstream answer (possible injection)")
+		}
 		conn.Close()
-		if err != nil {
-			last = err
-			continue
-		}
-		if nread < 12 {
-			last = errors.New("short upstream response")
-			continue
-		}
-		return buf[:nread], nil
 	}
 	if last == nil {
 		last = errors.New("all upstream dns failed")

@@ -4,7 +4,7 @@
 
 **做法**：在 `/etc/resolver/` 下写几个按域名生效的解析器文件，把 GitHub 系域名交给本机 53 端口上的本程序；本程序只回答这些域名，并解析到"当前网络下真能完成 TLS 握手、内容指纹对得上、下载又最快"的 IP 上。**其它域名一个字节都不碰。**
 
-当前版本 `1.0.19`。
+当前版本 `1.0.26`。
 
 ---
 
@@ -135,6 +135,15 @@ internal/selftest/   离线自检
 与 Linux 1.0.12 同一份 core 代码（`./sync-core.sh` 逐字同步），新增：**轮换复验**（首选每轮复验、其余按 `VerifiedAt` 轮换、新候选少量探索；实测稳态六域名合计约 20KB/轮，旧版同场景约 1MB）、**测速复用校验连接**、**测速平滑与首选迟滞**、**可用池落盘**（`pool-cache.json`，换网即清）、**自适应 DNS 预算**、**`/meta` 条件请求**、**指纹读取 1KB**。细节与参数表见 `../linux/DESIGN.md` 的"轮换复验与降流量（1.0.12）"。
 
 > 以上优化已在四端对齐：Android 1.0.21 / Windows 1.0.14 / Linux 1.0.13 / macOS 1.0.14；IPv6 / Happy Eyeballs、轮换复验、多源候选、可用池落盘、自适应 DNS 预算、`/meta` 条件请求在四端都生效。
+
+## 1.0.26：修复 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN（四端一致）
+
+- **症状**：加速开着、A 记录也对，浏览器却报"网页无法打开"，错误码 `net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN`。
+- **成因**：Chromium 会按 SVCB 解析 `HTTPS` / `SVCB`（64 / 65）记录里的 `alpn` 参数；ALPN 不含它支持的协议就整条解析失败。明文 53 上常见的注入形态正是"给 HTTPS 查询塞一条 A 记录"，4 字节 rdata 被当 SVCB 解析后 ALPN 变垃圾。实测 `github.com` 在 223.5.5.5 / 119.29.29.29 / 8.8.8.8 上 type 65 全为 NODATA，用户看到的记录只能来自伪造。
+- **加速域名的 SVCB / HTTPS 记录本地抑制**：直接回 NODATA（rcode 0、ANCOUNT 0、question 回显），不转发；首次触发打一条 `SVCB/HTTPS 记录本地抑制（NODATA）`。真记录一样有害——`ipv4hint` 把客户端拽回真实（可能被封）的地址、`ECH` 过不了链路、`alpn=h3` 诱发注定失败的 QUIC。
+- **转发应答严格校验**：事务 ID、QR、opcode、QDCOUNT、rcode ∈ {0,3}、question 逐字一致、answer 类型只能是查询类型本身或 CNAME / DNAME / RRSIG；同一个 socket 读到超时取第一条自洽包。
+- **上游全失败回 `SERVFAIL`**：让客户端立刻换路，而不是丢包干等超时。
+- **四端版本号统一为 `1.0.26`**；新增回归用例（Android `DnsCodecTest`、Linux / macOS `dnscodec_test.go`、Windows 自测「DNS 加固」一项）。
 
 ## 1.0.19：补齐 1.0.18 在 core 的漏同步
 

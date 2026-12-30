@@ -83,6 +83,22 @@ port 53
 用户自己）放的配置，整体备份/还原会把并发写入的内容一起回滚。只处理自己那 4 个
 文件名，冲突面最小。
 
+## DNS 加固：为什么必须抑制 SVCB/HTTPS 记录
+
+**症状**：加速开着、A 记录也给了对的地址，浏览器却报 `net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN`，页面打不开。
+
+**成因**：Chromium 拿到 `HTTPS` / `SVCB`（qtype 64 / 65）记录后，会按 SVCB 结构解析其中的 `alpn` 参数；只要记录里的 ALPN 不含它支持的协议，**整条解析直接失败**，连已经拿到的 A 记录都不用了。而明文 UDP 53 上常见的注入形态，正是"给一个 HTTPS 查询塞一条 A 记录"：4 字节 rdata 被当 SVCB 解析，ALPN 随即变成垃圾字节。（实测 `github.com` 在 223.5.5.5 / 119.29.29.29 / 8.8.8.8 上 type 65 全部是 NODATA，说明用户看到的 HTTPS 记录只可能来自伪造。）
+
+**为什么连真记录也不能用**：`github.com` 若真有了 HTTPS 记录，里面的 `ipv4hint` 会把客户端拽回真实（可能已被封的）地址、`ECH` 在链路上过不去、`alpn=h3` 会诱发一次注定失败的 QUIC 尝试——三样都和我们"DNS 层选 IP、不碰 TLS"的前提冲突。
+
+**做法（四端同一口径）**：
+
+1. 加速域名收到 qtype 64 / 65 → **本地回 NODATA**（rcode 0、ANCOUNT 0、question 原样回显、有 EDNS 则回显 OPT），绝不转发；首次触发打一条日志（`SVCB/HTTPS 记录本地抑制（NODATA）`）。
+2. 其它查询、其它域名照常转发，但转发回来的应答必须**区段自洽**：事务 ID 匹配、QR 置位、opcode=QUERY、QDCOUNT≥1、rcode ∈ {0,3}、question 的 name / qtype / qclass 逐字一致、每条 answer 的 RR 类型只能是查询类型本身或 CNAME(5) / DNAME(39) / RRSIG(46)。同一个 socket 上一直读到超时，取第一条通过校验的包——伪造包先到也不会被采信。
+3. 全部上游失败（或只收到伪造包）→ 回 **SERVFAIL(2)**，让客户端立刻换路，而不是丢包让客户端干等到超时。
+
+代价为零：不增加任何请求，只是不再把"注定有害的元记录"转给浏览器。
+
 ## 3. 上游 DNS：`scutil --dns` 快照优先
 
 - **来源**：`scutil --dns`（mDNSResponder 的真实视图），不读 `/etc/resolv.conf`

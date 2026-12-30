@@ -14,7 +14,13 @@ object DnsCodec {
 
     const val TYPE_A = 1
     const val TYPE_AAAA = 28
+    const val TYPE_CNAME = 5
     const val TYPE_OPT = 41
+    const val TYPE_DNAME = 39
+    const val TYPE_RRSIG = 46
+    /** SVCB / HTTPS（ALPN、ipv4hint、ECH 都挂在这两条记录里，见 [validateResponse] 与 Accelerator 的说明）。 */
+    const val TYPE_SVCB = 64
+    const val TYPE_HTTPS = 65
     const val CLASS_IN = 1
 
     class Malformed(msg: String) : Exception(msg)
@@ -153,6 +159,74 @@ object DnsCodec {
             w16(out, p, 0); p += 2
         }
         return out
+    }
+
+    /**
+     * 本地"这个类型没有记录"应答（NODATA）：question 原样回显、ANCOUNT=0、rcode=0。
+     *
+     * 用于 SVCB/HTTPS 查询的抑制：客户端收到 NODATA 会按"该域名没有 HTTPS 记录"处理，
+     * 继续用我们给的 A/AAAA；而一旦把它转发出去，明文 53 上被伪造的应答（常见形态是把
+     * 一条 A 记录塞进 HTTPS 查询的应答里）会被 Chrome 当成 SVCB 解析，ALPN 参数随即变成
+     * 垃圾字节，整条解析以 net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN 失败——A 记录明明可用，
+     * 页面却打不开。rcode=2 则是 SERVFAIL，用于"上游全军覆没"时让客户端立刻失败而不是干等。
+     */
+    fun buildEmpty(q: Query, rcode: Int = 0): ByteArray = buildResponse(q, emptyList(), ttl = 0, rcode = rcode)
+
+    /**
+     * 校验上游应答是否真的是"对这条查询的应答"，而不是路上塞进来的伪造包。
+     *
+     * 明文 53 的注入有两个层次：离路线注入靠猜事务 ID（ID + question 比对就能挡掉），
+     * 在路线注入能镜像 ID，只能靠**区段自洽**挡：应答的每条 RR 必须是查询类型本身，
+     * 或 CNAME/DNAME/RRSIG 这类合法中继。把 A 记录塞进 HTTPS 查询的应答，就是靠这一条拦下的。
+     */
+    fun validateResponse(q: Query, resp: ByteArray): Boolean {
+        if (resp.size < 12) return false
+        if (u16(resp, 0) != q.id) return false
+        val flags = u16(resp, 2)
+        if (flags and 0x8000 == 0) return false           // 不是应答
+        if (flags and 0x7800 != 0) return false           // opcode 不是 QUERY
+        if (u16(resp, 4) < 1) return false                // 没有 question
+        val rcode = flags and 0x000F
+        if (rcode != 0 && rcode != 3) return false        // FORMERR/REFUSED/NOTIMP 视作上游不可用
+        // question 必须逐字段一致（名字按大小写无关比较）
+        var p = 12
+        val name = StringBuilder()
+        try {
+            while (true) {
+                val l = resp[p].toInt() and 0xFF
+                p++
+                if (l == 0) break
+                if (l and 0xC0 != 0 || p + l > resp.size) return false
+                if (name.isNotEmpty()) name.append('.')
+                name.append(String(resp, p, l, Charsets.US_ASCII))
+                p += l
+            }
+            if (p + 4 > resp.size) return false
+        } catch (_: Exception) {
+            return false
+        }
+        if (!name.toString().equals(q.name, ignoreCase = true)) return false
+        if (u16(resp, p) != q.qtype || u16(resp, p + 2) != CLASS_IN) return false
+        p += 4
+        var an = u16(resp, 6)
+        val end = resp.size
+        try {
+            while (an > 0 && p < end) {
+                p = skipName(resp, p, end)
+                if (p + 10 > end) return false
+                val type = u16(resp, p)
+                val rdlen = u16(resp, p + 8)
+                p += 10 + rdlen
+                if (p > end) return false
+                if (type != q.qtype && type != TYPE_CNAME && type != TYPE_DNAME && type != TYPE_RRSIG) {
+                    return false
+                }
+                an--
+            }
+        } catch (_: Exception) {
+            return false
+        }
+        return true
     }
 
     /** 构造一条 DoH 查询报文（含 EDNS0，UDP 载荷 1232）。 */

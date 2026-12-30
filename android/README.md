@@ -4,7 +4,7 @@
 
 **一句话原理**：GitHub 的证书校验绑定的是**域名**而不是 IP，所以只要把这个域名解析到一个"能完成 TLS 握手的可用 IP"上，浏览器/客户端自然就连通了 —— 不需要中间人、不需要装 CA 证书、不需要 root。本应用因此**只接管 DNS**。
 
-当前版本 `1.0.25`。
+当前版本 `1.0.26`。
 
 ---
 
@@ -44,7 +44,7 @@ FastGithub 在 Windows 上靠 **WinDivert + 反向代理 + TLS 中间人**工作
 
 ### 版本号
 
-主界面标题右端有一个徽章显示当前版本（如 `v1.0.25`），内容取自 `PackageManager`，与「设置 → 应用信息」里看到的一致。启动日志第一行也会写 `应用启动 v1.0.25`，方便升级后核对装没装上。
+主界面标题右端有一个徽章显示当前版本（如 `v1.0.26`），内容取自 `PackageManager`，与「设置 → 应用信息」里看到的一致。启动日志第一行也会写 `应用启动 v1.0.26`，方便升级后核对装没装上。
 
 ## 3. 构建
 
@@ -191,6 +191,15 @@ app/src/main/java/com/fastgithub/android/
 ### 轮换复验 / 可用池落盘 / 自适应预算（1.0.19 / 1.0.12 / 1.0.13）
 
 与 Linux 1.0.12 / macOS 1.0.13 同一套算法：首选每轮复验、其余按"上次坐实时间"轮换、健康时探索降为隔轮 1 个；测速复用校验连接（不再重开 TCP+TLS）、测速结论 10/15 分钟有效、测速平滑（新 2 旧 1）+ 首选迟滞（≥最佳 60% 保持第一）；可用池落盘 `pool-cache.json`（换网/停止即清）；`/meta` 带 `If-None-Match`；指纹读取 1024 字节；应答 4 → 6 条且全部按 /24 分组轮转错开；DNS 预算按握手时延 EWMA 自适应（`3×EWMA+400ms`，夹在 900ms–2.5s）。日志格式改为 `[N 可用，本轮测 M，内容确认 X，最快 Y kbps]`。
+
+## 1.0.26：修复 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN（四端一致）
+
+- **症状**：加速开着、A 记录也对，浏览器却报"网页无法打开"，错误码 `net::ERR_DNS_NO_MATCHING_SUPPORTED_ALPN`。
+- **成因**：Chromium 会按 SVCB 解析 `HTTPS` / `SVCB`（64 / 65）记录里的 `alpn` 参数；ALPN 不含它支持的协议就整条解析失败。明文 53 上常见的注入形态正是"给 HTTPS 查询塞一条 A 记录"，4 字节 rdata 被当 SVCB 解析后 ALPN 变垃圾。实测 `github.com` 在 223.5.5.5 / 119.29.29.29 / 8.8.8.8 上 type 65 全为 NODATA，用户看到的记录只能来自伪造。
+- **加速域名的 SVCB / HTTPS 记录本地抑制**：直接回 NODATA（rcode 0、ANCOUNT 0、question 回显），不转发；首次触发打一条 `SVCB/HTTPS 记录本地抑制（NODATA）`。真记录一样有害——`ipv4hint` 把客户端拽回真实（可能被封）的地址、`ECH` 过不了链路、`alpn=h3` 诱发注定失败的 QUIC。
+- **转发应答严格校验**：事务 ID、QR、opcode、QDCOUNT、rcode ∈ {0,3}、question 逐字一致、answer 类型只能是查询类型本身或 CNAME / DNAME / RRSIG；同一个 socket 读到超时取第一条自洽包。
+- **上游全失败回 `SERVFAIL`**：让客户端立刻换路，而不是丢包干等超时。
+- **四端版本号统一为 `1.0.26`**；新增回归用例（Android `DnsCodecTest`、Linux / macOS `dnscodec_test.go`、Windows 自测「DNS 加固」一项）。
 
 ## 1.0.25：把「被限流」和「IP 坏了」分开，WiFi 探测不再被封（四端一致）
 

@@ -85,16 +85,28 @@ class UpstreamDns(private val ctx: Context) {
     fun forward(query: ByteArray, timeoutMs: Int = 2000): ByteArray? {
         val targets = servers
         if (targets.isEmpty()) return null
+        val q = runCatching { DnsCodec.parseQuery(query, 0, query.size) }.getOrNull()
+        val deadline = System.currentTimeMillis() + timeoutMs
         for (s in targets) {
+            val left = deadline - System.currentTimeMillis()
+            if (left <= 0) break
             try {
                 DatagramSocket().use { sock ->
-                    sock.soTimeout = timeoutMs
+                    sock.soTimeout = left.toInt().coerceAtLeast(1)
                     sock.send(DatagramPacket(query, query.size, s, 53))
                     val buf = ByteArray(4096)
-                    val resp = DatagramPacket(buf, buf.size)
-                    sock.receive(resp)
-                    if (resp.length >= query.size.coerceAtMost(2)) {
-                        return buf.copyOf(resp.length)
+                    // 同一个 socket 上可能先到伪造包、后到真包：一直读到超时，挑第一条自洽的。
+                    // 伪造包（尤其是"给 HTTPS 查询塞 A 记录"这种）会在 validateResponse 里被拒。
+                    while (System.currentTimeMillis() < deadline) {
+                        val resp = DatagramPacket(buf, buf.size)
+                        try {
+                            sock.receive(resp)
+                        } catch (_: Exception) {
+                            break
+                        }
+                        val got = buf.copyOf(resp.length)
+                        if (q != null && DnsCodec.validateResponse(q, got)) return got
+                        if (q == null && got.size >= 12) return got
                     }
                 }
             } catch (_: Exception) {

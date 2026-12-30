@@ -9,11 +9,22 @@ import (
 
 // DNS 常量
 const (
-	TypeA    = 1
-	TypeAAAA = 28
-	TypeOPT  = 41
-	ClassIN  = 1
+	TypeA     = 1
+	TypeAAAA  = 28
+	TypeCNAME = 5
+	TypeOPT   = 41
+	TypeDNAME = 39
+	TypeRRSIG = 46
+	// SVCB / HTTPS：ALPN、ipv4hint、ECH 都挂在这两条记录里。见 ValidateResponse 与
+	// run.go 里"本地 NODATA"的注释——明文 53 上被注入的这类应答是
+	// ERR_DNS_NO_MATCHING_SUPPORTED_ALPN 的来源。
+	TypeSVCB  = 64
+	TypeHTTPS = 65
+	ClassIN   = 1
 )
+
+// RCodeSERVFAIL：上游全部失败（或只收到伪造包）时回给客户端，让它立刻换路而不是干等。
+const RCodeSERVFAIL = 2
 
 // 头部各字段的偏移。写死成常量是为了避免"读成另一个字段"这类低级错误：
 // 曾出现过把 QDCOUNT(4) 与 ANCOUNT(6) 读反，导致从 DoH 应答里永远取不到 A 记录。
@@ -206,6 +217,88 @@ func BuildResponse(q *Query, ips []net.IP, ttl uint32, rcode int) []byte {
 		out = append(out, opt[:]...)
 	}
 	return out
+}
+
+// BuildEmpty 本地"这个类型没有记录"应答（NODATA）：question 原样回显、ANCOUNT=0。
+//
+// SVCB/HTTPS 查询走这条路：客户端收到 NODATA 会按"该域名没有 HTTPS 记录"处理，继续用我们
+// 给的 A/AAAA；转发出去则可能收到伪造包（典型形态：把一条 A 记录塞进 HTTPS 查询的应答），
+// 浏览器按 SVCB 解析后 ALPN 变成垃圾，整条解析以 ERR_DNS_NO_MATCHING_SUPPORTED_ALPN 失败。
+func BuildEmpty(q *Query, rcode int) []byte { return BuildResponse(q, nil, 0, rcode) }
+
+// ValidateResponse 判断 resp 是不是"对 q 的应答"，而不是路上塞进来的伪造包。
+//
+// 明文 53 的注入分两层：离路线靠猜事务 ID（ID + question 比对即可挡），在路线能镜像 ID，
+// 只能靠区段自洽挡——应答的每条 RR 必须是查询类型本身，或 CNAME/DNAME/RRSIG 这类合法中继。
+// "给 HTTPS 查询塞 A 记录"正是靠这一条拦下的。
+func ValidateResponse(q *Query, resp []byte) bool {
+	if q == nil || len(resp) < hdrLen {
+		return false
+	}
+	if binary.BigEndian.Uint16(resp[offID:]) != q.ID {
+		return false
+	}
+	flags := binary.BigEndian.Uint16(resp[offFlags:])
+	if flags&0x8000 == 0 || flags&0x7800 != 0 { // 不是应答 / opcode 不是 QUERY
+		return false
+	}
+	if binary.BigEndian.Uint16(resp[offQDCount:]) < 1 {
+		return false
+	}
+	if rc := int(flags & 0x000F); rc != 0 && rc != 3 { // FORMERR/REFUSED/NOTIMP 视作上游不可用
+		return false
+	}
+	p := hdrLen
+	var name strings.Builder
+	for {
+		if p >= len(resp) {
+			return false
+		}
+		l := int(resp[p])
+		p++
+		if l == 0 {
+			break
+		}
+		if l&0xC0 != 0 || p+l > len(resp) {
+			return false
+		}
+		if name.Len() > 0 {
+			name.WriteByte('.')
+		}
+		name.Write(resp[p : p+l])
+		p += l
+	}
+	if p+4 > len(resp) {
+		return false
+	}
+	if binary.BigEndian.Uint16(resp[p:]) != q.QType ||
+		binary.BigEndian.Uint16(resp[p+2:]) != ClassIN {
+		return false
+	}
+	if !strings.EqualFold(name.String(), q.Name) {
+		return false
+	}
+	p += 4
+	an := int(binary.BigEndian.Uint16(resp[offANCount:]))
+	for i := 0; i < an; i++ {
+		var err error
+		if p, err = skipName(resp, p); err != nil {
+			return false
+		}
+		if p+10 > len(resp) {
+			return false
+		}
+		typ := binary.BigEndian.Uint16(resp[p:])
+		rdlen := int(binary.BigEndian.Uint16(resp[p+8:]))
+		p += 10 + rdlen
+		if p > len(resp) {
+			return false
+		}
+		if typ != q.QType && typ != TypeCNAME && typ != TypeDNAME && typ != TypeRRSIG {
+			return false
+		}
+	}
+	return true
 }
 
 // BuildQuery 构造一条发往 DoH 的查询（带 EDNS0，声明 1232）。
