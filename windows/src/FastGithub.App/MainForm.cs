@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Net.Sockets;
 using FastGithub.App.Windows;
 using FastGithub.Core;
+using FastGithub.Core.Dns;
 
 namespace FastGithub.App;
 
@@ -23,11 +24,14 @@ public sealed class MainForm : Form
     private static readonly Color Primary = Color.FromArgb(0x1F, 0x6F, 0xEB);
 
     private readonly Label _title = new();
+    private readonly Label _version = new();
+    private readonly Panel _versionBadge = new();
     private readonly Label _subtitle = new();
     private readonly Label _sectionLabel = new();
     private readonly Label _status = new();
     private readonly Label _warn = new();
     private readonly Label _stats = new();
+    private readonly Label _traffic = new();
     private readonly Button _toggle = new();
     private readonly Button _refresh = new();
     private readonly Button _copyLog = new();
@@ -85,7 +89,6 @@ public sealed class MainForm : Form
 
     private void BuildUi()
     {
-        Text = "GitHub 加速";
         ClientSize = new Size(544, 656);
         MinimumSize = new Size(560, 520);
         StartPosition = FormStartPosition.CenterScreen;
@@ -96,11 +99,27 @@ public sealed class MainForm : Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         DoubleBuffered = true;
 
+        // 版本号：标题栏与窗口右上角各放一份——任务栏悬停/切窗口看到的是标题栏那份，
+        // 打开窗口一眼看到的是右上角徽章那份。从程序集读，不写死，避免升级时忘了改。
+        var version = AppVersion();
+
+        Text = "GitHub 加速  v" + version;
         _title.Text = "GitHub 加速";
         _title.Font = new Font("Microsoft YaHei UI", 19f, FontStyle.Bold, GraphicsUnit.Point);
         _title.ForeColor = TextColor;
         _title.AutoSize = false;
-        _title.Bounds = new Rectangle(20, 14, 500, 36);
+        _title.Bounds = new Rectangle(20, 14, 380, 36);
+
+        _versionBadge.BackColor = Card;
+        _versionBadge.Bounds = new Rectangle(440, 20, 84, 26);
+        _versionBadge.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _version.Text = "v" + version;
+        _version.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold, GraphicsUnit.Point);
+        _version.ForeColor = TextColor;
+        _version.TextAlign = ContentAlignment.MiddleCenter;
+        _version.AutoSize = false;
+        _version.Dock = DockStyle.Fill;
+        _versionBadge.Controls.Add(_version);
 
         _subtitle.Text = "DNS 接管 · 最优 IP 选路 · 不改 TLS";
         _subtitle.ForeColor = Muted;
@@ -148,6 +167,14 @@ public sealed class MainForm : Form
         _stats.AutoSize = false;
         _stats.Bounds = new Rectangle(140, 264, 384, 22);
 
+        // 探测流量：移动数据 / WiFi / 合计 三桶，外加"当前走哪条网络、累计了多久"
+        _traffic.Text = "探测流量 移动数据 0 B · WiFi 0 B · 合计 0 B";
+        _traffic.ForeColor = Muted;
+        _traffic.AutoSize = false;
+        _traffic.Bounds = new Rectangle(20, 290, 504, 34);
+        _traffic.Cursor = Cursors.Hand;
+        _traffic.DoubleClick += OnTrafficReset;
+
         _logBox.Multiline = true;
         _logBox.ReadOnly = true;
         _logBox.ScrollBars = ScrollBars.Vertical;
@@ -155,11 +182,12 @@ public sealed class MainForm : Form
         _logBox.ForeColor = Color.FromArgb(0xC9, 0xD1, 0xD9);
         _logBox.BorderStyle = BorderStyle.FixedSingle;
         _logBox.Font = new Font("Consolas", 9f, FontStyle.Regular, GraphicsUnit.Point);
-        _logBox.Bounds = new Rectangle(20, 296, 504, 340);
+        _logBox.Bounds = new Rectangle(20, 330, 504, 306);
         _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom;
         _logBox.WordWrap = true;
 
         Controls.Add(_title);
+        Controls.Add(_versionBadge);
         Controls.Add(_subtitle);
         Controls.Add(_sectionLabel);
         Controls.Add(_status);
@@ -169,6 +197,7 @@ public sealed class MainForm : Form
         Controls.Add(_openLog);
         Controls.Add(_copyLog);
         Controls.Add(_stats);
+        Controls.Add(_traffic);
         Controls.Add(_logBox);
 
         HookLogScroll();
@@ -196,10 +225,21 @@ public sealed class MainForm : Form
     private void OnFormLoad(object sender, EventArgs e)
     {
         AppLog.Appended += OnLogAppended;
+
+        // 探测流量统计：读回上次的累计值，再按当前网卡类型定桶
+        TrafficMeter.Init(System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FastGithubWin", "traffic.txt"));
+        Profiles.Log = m => AppLog.Write("selector  " + m);
+        HealthStats.Init(System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "FastGithubWin", "health.txt"));
+        NetworkKindWatcher.Refresh(force: true);
+        UpdateTrafficLine();
         _logWindow.Seed(AppLog.Snapshot(), InitialViewLines);
         RebuildLogView(scrollToBottom: true);
 
-        Log("应用启动");
+        Log("应用启动 v" + AppVersion());
         Log($"日志文件：{AppLog.FilePath}");
         _accel = new Accelerator(msg => AppLog.Write("selector  " + msg));
 
@@ -321,6 +361,16 @@ public sealed class MainForm : Form
             _server = server;
             _upstream = new UpstreamForwarder(snapshot.Upstreams, m => AppLog.Write("upstream  " + m));
             _gateway = new DnsGateway(_accel, q => _upstream.Forward(q), m => AppLog.Write("gateway  " + m));
+
+            // 多源候选（与 Android 同口径）：系统上游解析器 + dig 式公共明文 53。
+            // 两路都只是"补充候选"，最后都要过 TLS + 内容指纹 + 证书 SAN 校验。
+            _accel.SystemResolver = async (h, ct) =>
+            {
+                var q = DnsCodec.BuildDohQuery(h);
+                var resp = await Task.Run(() => _upstream.Forward(q), ct);
+                return resp == null ? new List<string>() : DnsCodec.ParseAAnswers(resp);
+            };
+            _accel.PublicResolver = (h, ct) => FastGithub.Core.Dns.PlainDnsClient.QueryAsync(h, ct);
             Log($"上游 DNS：{string.Join(", ", _upstream.Servers)}");
             _snapshot = snapshot;
             _running = true;
@@ -403,6 +453,7 @@ public sealed class MainForm : Form
         _toggle.FlatAppearance.BorderColor = Color.FromArgb(0x38, 0x8B, 0xFD);
         _toggle.BackColor = Primary;
         _stats.Text = "服务未运行";
+        UpdateTrafficLine();
         RefreshNetworkSummary();
 
         _busy = false;
@@ -441,9 +492,10 @@ public sealed class MainForm : Form
     private void OnNetTimerTick(object sender, EventArgs e)
     {
         _netTimer.Stop();
+        NetworkKindWatcher.Refresh(force: true);
         if (IsDisposed || !_running || _accel == null) return;
 
-        Log("检测到网络变化，作废旧选路并重新测速");
+        Log("检测到网络变化，作废旧选路并重新测试");
         try
         {
             var fresh = WindowsDns.CurrentUpstreams(_snapshot?.Adapters);
@@ -489,9 +541,18 @@ public sealed class MainForm : Form
                 if (interval != lastLogged)
                 {
                     lastLogged = interval;
-                    AppLog.Write(interval == WarmScheduler.ActiveIntervalMs
-                        ? "预热节奏：60 秒一轮（检测到 GitHub 请求）"
+                    AppLog.Write(idle < WarmScheduler.ActiveWindowMs
+                        ? $"预热节奏：{WarmScheduler.Describe(interval)}一轮（检测到 GitHub 请求，{Profiles.LabelOf(Profiles.Current)}档）"
                         : $"空闲 {idle / 60_000} 分钟，预热间隔放宽到 {WarmScheduler.Describe(interval)}");
+                }
+
+                // 过期补刷优先：只刷刚过期的那几个域名，比跑一整套预热域名省得多
+                var stale = _accel.ConsumeStaleHosts();
+                if (stale.Count > 0)
+                {
+                    try { await _accel.RefreshHostsAsync(stale, ct); }
+                    catch (OperationCanceledException) { return; }
+                    catch (Exception ex) { AppLog.Write("补刷异常：" + ex.Message); }
                 }
 
                 if (_accel.ConsumeWarmRequest() || now >= nextWarmAt)
@@ -622,6 +683,33 @@ public sealed class MainForm : Form
         }
         var upstream = _snapshot?.Upstreams?.FirstOrDefault() ?? "-";
         _stats.Text = $"查询 {_server.QueryCount} · 应答 {_server.AnswerCount} · 缓存域名 {_accel?.CachedHostCount ?? 0} · 上游 {upstream}";
+        UpdateTrafficLine();
+    }
+
+    /// <summary>每秒刷新一次：数字要跟着探测实时爬，用户才信这是真的在记。</summary>
+    private void UpdateTrafficLine()
+    {
+        NetworkKindWatcher.Refresh();
+        _traffic.Text = TrafficMeter.Summary() + Environment.NewLine + TrafficMeter.Detail()
+            + Environment.NewLine
+            + $"首选可用 {HealthStats.PreferredRateText()}（{HealthStats.PreferredOk}/{HealthStats.Served} 轮）";
+    }
+
+    /// <summary>双击清零（不弹确认框，因为只清统计、不动选路）。</summary>
+    private void OnTrafficReset(object sender, EventArgs e)
+    {
+        TrafficMeter.Reset();
+        UpdateTrafficLine();
+        Log("探测流量累计已清零");
+    }
+
+    /// <summary>读程序集版本（csproj 里的 &lt;Version&gt;），去掉 "+commit" 之类的元数据后缀。</summary>
+    private static string AppVersion()
+    {
+        var v = Application.ProductVersion;
+        if (string.IsNullOrEmpty(v)) return "?";
+        var plus = v.IndexOf('+');
+        return plus > 0 ? v[..plus] : v;
     }
 
     private void SetStatus(string text, Color color)
