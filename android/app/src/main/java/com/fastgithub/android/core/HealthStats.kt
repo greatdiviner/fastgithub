@@ -35,6 +35,8 @@ object HealthStats {
     private var rounds = 0L
     private var served = 0L
     private var prefOk = 0L
+    /** 连续多少轮"首选坐实"；任何一次失败清零。只为决定预热节奏要不要放宽。 */
+    private var streak = 0
     private var lastSaved = 0L
     private var lastSaveAt = 0L
 
@@ -55,6 +57,7 @@ object HealthStats {
     fun recordRound(servedNow: Boolean, preferredOk: Boolean) {
         val save = synchronized(lock) {
             rounds++
+            if (servedNow && preferredOk) streak++ else streak = 0
             if (servedNow) {
                 served++
                 if (preferredOk) prefOk++
@@ -69,6 +72,9 @@ object HealthStats {
         }
         if (save) persist()
     }
+
+    /** 连续多少轮"首选坐实"。[WarmScheduler] 用它决定是否放宽活跃期节奏。 */
+    fun healthyStreak(): Int = synchronized(lock) { streak }
 
     fun totalRounds(): Long = synchronized(lock) { rounds }
 
@@ -94,6 +100,8 @@ object HealthStats {
             rounds = 0L
             served = 0L
             prefOk = 0L
+            // 连带清连续健康轮次，否则清账后第一轮就可能触发降频
+            streak = 0
             lastSaved = 0L
             lastSaveAt = System.currentTimeMillis()
         }
