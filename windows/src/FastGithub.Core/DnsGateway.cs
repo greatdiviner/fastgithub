@@ -61,12 +61,21 @@ public sealed class DnsGateway
 
         if (ips.Count == 0)
         {
-            // 探测全灭时宁可回空应答（快速失败），也不把污染的 IP 交给客户端
-            _log($"{host} 无可用 IP，返回空应答");
+            // 探测全灭：原样把这个问题交给上游 DNS，而不是回空应答。
+            // 回空（NODATA）会让"本来能打开"的域名打不开——成功率就低于"关掉加速"了；
+            // 转发出去得到的正是"不开加速时会拿到的那份答案"，最差也不过是原样水平。
+            var upstream = _forward(packet);
+            if (upstream != null && upstream.Length > 0)
+            {
+                _log($"{host} 无可用 IP，原样转发上游");
+                return upstream;
+            }
+            _log($"{host} 无可用 IP 且上游不可用，返回空应答");
             return DnsCodec.BuildResponse(query, Array.Empty<byte[]>(), 30);
         }
 
-        var bytes = ips.Take(2).Select(DnsCodec.IpToBytes).Where(b => b != null).ToList();
+        // 一次给 4 条 A 记录（已按 /24 错开）：客户端可自行重试，多给两条备胎是零流量的成功率
+        var bytes = ips.Take(4).Select(DnsCodec.IpToBytes).Where(b => b != null).ToList();
         return DnsCodec.BuildResponse(query, bytes, 60);
     }
 }

@@ -10,6 +10,9 @@ namespace FastGithub.Core.Dns;
 /// </summary>
 public sealed class DohClient : IDisposable
 {
+    /// <summary>TLS 上的 HTTP 请求行与各头部，实际约 300~400 字节。</summary>
+    private const int DohReqOverhead = 360;
+
     private static readonly string[] Endpoints =
     {
         "https://dns.alidns.com/dns-query",
@@ -67,11 +70,21 @@ public sealed class DohClient : IDisposable
             req.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/dns-message");
             req.Headers.Accept.ParseAdd("application/dns-message");
 
-            using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!resp.IsSuccessStatusCode) return new List<string>();
+            var received = 0;
+            try
+            {
+                using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!resp.IsSuccessStatusCode) return new List<string>();
 
-            var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
-            return DnsCodec.ParseAAnswers(bytes);
+                var bytes = await resp.Content.ReadAsByteArrayAsync(ct);
+                received = bytes.Length;
+                return DnsCodec.ParseAAnswers(bytes);
+            }
+            finally
+            {
+                // 请求头（请求行 + accept/content-type/host）与 POST 报文也是真实流量，失败也要记
+                TrafficMeter.Add(DohReqOverhead + body.Length + received);
+            }
         }
         catch
         {

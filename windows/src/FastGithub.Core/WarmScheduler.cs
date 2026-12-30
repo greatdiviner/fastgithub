@@ -11,10 +11,11 @@ namespace FastGithub.Core;
 /// </summary>
 public static class WarmScheduler
 {
-    /// <summary>视为"正在使用"的窗口：最近 3 分钟内有真实查询，就维持 60 秒一轮。</summary>
+    /// <summary>视为"正在使用"的窗口：最近 3 分钟内有真实查询，就维持活跃档间隔。</summary>
     public const long ActiveWindowMs = 3 * 60_000L;
 
-    public const long ActiveIntervalMs = 60_000L;
+    /// <summary>活跃期间隔：标准档 60 秒，省流量档 5 分钟（见 Profiles.ActiveIntervalMs）。</summary>
+    public static long ActiveIntervalMs => Profiles.ActiveIntervalMs;
     public const long ShortIdleIntervalMs = 5 * 60_000L;
     public const long LongIdleIntervalMs = 30 * 60_000L;
     public const long DeepIdleIntervalMs = 2 * 60 * 60_000L;
@@ -29,7 +30,8 @@ public static class WarmScheduler
     }
 
     /// <summary>间隔的人话说明，日志用。</summary>
-    public static string Describe(long intervalMs) => intervalMs == ActiveIntervalMs ? "60 秒"
+    public static string Describe(long intervalMs) => intervalMs < 60_000L ? $"{intervalMs / 1000} 秒"
+        : intervalMs == ActiveIntervalMs ? $"{intervalMs / 60_000} 分钟"
         : intervalMs == ShortIdleIntervalMs ? "5 分钟"
         : intervalMs == LongIdleIntervalMs ? "30 分钟"
         : "2 小时";
