@@ -32,3 +32,14 @@ func TestPanelStickyRules(t *testing.T) {
 		}
 	}
 }
+
+// TestPanelShowsVersion 面板头部必须显著展示版本号：用户靠它判断要不要升级。
+func TestPanelShowsVersion(t *testing.T) {
+	page := Page()
+	if !strings.Contains(page, `id="ver"`) {
+		t.Error("面板缺少版本号元素 id=\"ver\"")
+	}
+	if !strings.Contains(page, "document.getElementById('ver').textContent = 'v' + (s.version") {
+		t.Error("版本号没有从 /api/state 的 version 填进面板")
+	}
+}

@@ -29,6 +29,9 @@ const pageHTML = `<!DOCTYPE html>
   header { padding: 20px 24px 12px; }
   h1 { margin: 0; font-size: 22px; font-weight: 600; }
   .sub { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .ver { display: inline-block; margin-left: 8px; padding: 2px 9px; border-radius: 6px;
+         background: var(--card); border: 1px solid var(--line); color: var(--fg);
+         font-size: 13px; font-weight: 600; vertical-align: middle; }
   .row { display: flex; gap: 12px; padding: 0 24px; flex-wrap: wrap; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px;
           padding: 12px 14px; font-size: 13px; color: var(--muted); }
@@ -60,7 +63,8 @@ const pageHTML = `<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <h1>GitHub 加速 <span style="font-size:13px;color:var(--muted)">Linux 版</span></h1>
+  <h1>GitHub 加速 <span style="font-size:13px;color:var(--muted)">Linux 版</span>
+    <span id="ver" class="ver">v…</span></h1>
   <div class="sub">只接管 DNS · 最优 IP 选路 · 不改 TLS</div>
 </header>
 
@@ -72,6 +76,15 @@ const pageHTML = `<!DOCTYPE html>
   <div style="flex:1"></div>
   <button class="primary" id="refresh">重新测速</button>
   <button id="copy">复制全部日志</button>
+</div>
+
+<div class="row" title="只统计探测真正收发的字节；链路上还有 TLS 记录头与 TCP/IP 头，实际多 5% 上下">
+  <div class="card">探测流量：移动数据 <b id="tmobile">-</b> · WiFi <b id="twifi">-</b> · 合计 <b id="ttotal">-</b>
+    <span id="tnet" style="color:var(--muted)"></span></div>
+</div>
+
+<div class="row" title="可控层的连通率：每轮探测给出的首选 IP 有没有被坐实（内容指纹 + 证书 SAN）">
+  <div class="card">首选可用 <b id="hpref">-</b> · <span id="hrounds">-</span></div>
 </div>
 
 <div id="logWrap">
@@ -257,9 +270,21 @@ const pageHTML = `<!DOCTYPE html>
         document.getElementById('state').innerHTML =
           '<span class="dot ' + (s.running ? 'on' : 'off') + '"></span>' +
           (s.running ? '运行中 · ' + s.listen : '未运行');
+        document.getElementById('ver').textContent = 'v' + (s.version || '?');
         document.getElementById('cache').textContent = s.cacheSize;
         document.getElementById('upstream').textContent =
           (s.upstream && s.upstream.length) ? s.upstream.join(', ') : '-';
+        if (s.traffic) {
+          document.getElementById('tmobile').textContent = s.traffic.mobile;
+          document.getElementById('twifi').textContent = s.traffic.wifi;
+          document.getElementById('ttotal').textContent = s.traffic.total;
+          document.getElementById('tnet').textContent = '（' + s.traffic.detail + '）';
+        }
+        if (s.health) {
+          document.getElementById('hpref').textContent = s.health.preferred;
+          document.getElementById('hrounds').textContent =
+            '首选坐实 ' + s.health.preferredOk + ' / 给出答案 ' + s.health.served + ' 轮（共探测 ' + s.health.rounds + ' 轮）';
+        }
       })
       .catch(function () {});
   }
@@ -280,7 +305,7 @@ const pageHTML = `<!DOCTYPE html>
     .catch(function () {});
 
   setInterval(poll, 800);
-  setInterval(pollState, 2000);
+  setInterval(pollState, 1000);
   pollState();
 
   document.getElementById('refresh').addEventListener('click', function () {

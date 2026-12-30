@@ -35,6 +35,10 @@ type Status struct {
 	CacheSize int      `json:"cacheSize"`
 	Total     int      `json:"totalLines"`
 	Version   string   `json:"version"`
+	// Traffic 是探测流量三桶快照（移动数据 / WiFi / 合计 + 当前网络），前端直接贴字符串。
+	Traffic core.TrafficOverview `json:"traffic"`
+	// Health 是连通率账本快照（首选可用率 = 首选的 IP 被坐实的轮次 / 给出答案的轮次）。
+	Health map[string]any `json:"health"`
 }
 
 // LinesPayload 是 /api/logs 的响应。
@@ -111,6 +115,9 @@ func (u *UI) handleIndex(w http.ResponseWriter, _ *http.Request) {
 func Page() string { return pageHTML }
 
 func (u *UI) handleState(w http.ResponseWriter, _ *http.Request) {
+	// 面板每 2 秒轮询一次，顺手刷新"当前算不算移动数据"（内部 5 秒节流），
+	// 这样流量快照里的网络标签永远是新的，而不用另开一个后台循环。
+	core.NetWatcher.Refresh(false)
 	writeJSON(w, u.state())
 }
 
