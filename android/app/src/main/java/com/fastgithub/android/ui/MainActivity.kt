@@ -22,6 +22,9 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.fastgithub.android.R
 import com.fastgithub.android.core.AppState
 import com.fastgithub.android.core.LogFollow
+import com.fastgithub.android.core.HealthStats
+import com.fastgithub.android.core.TrafficMeter
+import com.fastgithub.android.net.NetworkKind
 import com.fastgithub.android.databinding.ActivityMainBinding
 import com.fastgithub.android.vpn.GithubVpnService
 import kotlinx.coroutines.flow.collect
@@ -76,8 +79,12 @@ class MainActivity : AppCompatActivity() {
         b = ActivityMainBinding.inflate(layoutInflater)
         setContentView(b.root)
 
+        TrafficMeter.init(this)
+        HealthStats.init(this)
+        showVersion()
         wireSwitch()
         wireButtons()
+        wireTraffic()
         wireLogScroll()
         observeState()
         showWarnings()
@@ -94,12 +101,16 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         b.scrollLog.removeCallbacks(idleBackTicker)
+        b.tvTraffic.removeCallbacks(trafficTicker)
     }
 
     override fun onResume() {
         super.onResume()
         showWarnings()
         b.scrollLog.postDelayed(idleBackTicker, 1000L)
+        // 流量要"实时"：每秒重算一次文本，用户开着加速器就能看着数字往上爬
+        renderTraffic()
+        b.tvTraffic.postDelayed(trafficTicker, 1000L)
         // 再强制一次到底。onStart 的复位早于日志流重发（setText），而 setText
         // 会让 ScrollView 的滚动位置回到顶部，所以必须在这一帧之后再补一次。
         scrollLogToBottom()
@@ -169,6 +180,65 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    // ---------------------------------------------------------------- 版本号
+
+    /**
+     * 把版本号填进标题右端的徽章。
+     *
+     * 为什么从 PackageManager 读而不是写死字符串：版本写在 build.gradle.kts 里，
+     * 写死会在某次升级时忘了改，变成"装的 1.0.15、界面显示 1.0.14"这种自欺欺人的事。
+     * 用 PackageManager 读到的就是系统记的版本，跟「设置 → 应用信息」里一致。
+     */
+    private fun showVersion() {
+        val name = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull().takeUnless { it.isNullOrBlank() } ?: "?"
+        b.tvVersion.text = "v$name"
+    }
+
+    // ---------------------------------------------------------------- 探测流量
+
+    /** 每秒刷一次流量文本（秒级足够"实时"，又不会让 UI 线程空转）。 */
+    private val trafficTicker = object : Runnable {
+        override fun run() {
+            renderTraffic()
+            b.tvTraffic.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun wireTraffic() {
+        // 长按清零：清零只动本机累计，不影响选路与缓存
+        b.tvTraffic.setOnLongClickListener {
+            TrafficMeter.reset()
+            AppState.log("探测流量累计已清零")
+            renderTraffic()
+            true
+        }
+    }
+
+    /**
+     * 渲染三桶流量：移动数据 / WiFi / 合计。
+     *
+     * 服务没跑时也刷新当前网络类型，否则用户看到的永远是上一次留下的标签；
+     * 判定与 NetMonitor 共用同一套逻辑（NetworkKind），两处口径不会打架。
+     */
+    private fun renderTraffic() {
+        NetworkKind.refresh(getSystemService(ConnectivityManager::class.java))
+        val mobile = TrafficMeter.formatBytes(TrafficMeter.mobileBytes())
+        val wifi = TrafficMeter.formatBytes(TrafficMeter.wifiBytes())
+        val total = TrafficMeter.formatBytes(TrafficMeter.totalBytes())
+        val net = TrafficMeter.networkName()
+        val head = "探测流量 移动数据 $mobile · WiFi $wifi · 合计 $total"
+        val tail = if (TrafficMeter.totalBytes() > 0L) {
+            val dur = TrafficMeter.formatDuration(System.currentTimeMillis() - TrafficMeter.sinceMillis())
+            "（已累计 $dur，当前 $net）· 长按清零"
+        } else {
+            "（当前 $net，等待首次探测）· 长按清零"
+        }
+        val health = "首选可用 ${HealthStats.preferredRateText()}（${HealthStats.preferredOkRounds()}/${HealthStats.servedRounds()} 轮）"
+        b.tvTraffic.text = head + "\n" + tail + "\n" + health
     }
 
     // ---------------------------------------------------------------- 日志滚动

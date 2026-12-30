@@ -16,6 +16,27 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
+    <!--
+        版本号徽章：放在标题同一行的右端，一眼能看到"现在装的是哪一版"，用来判断要不要升级。
+        内容由 MainActivity 从 PackageManager 读 versionName 填进来，不在布局里写死。
+    -->
+    <TextView
+        android:id="@+id/tvVersion"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bg_version_badge"
+        android:paddingStart="10dp"
+        android:paddingTop="4dp"
+        android:paddingEnd="10dp"
+        android:paddingBottom="4dp"
+        android:text="v…"
+        android:textColor="#E6EDF3"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        app:layout_constraintBottom_toBottomOf="@id/title"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toTopOf="@id/title" />
+
     <TextView
         android:id="@+id/subtitle"
         android:layout_width="0dp"
@@ -61,6 +82,22 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toBottomOf="@id/switchAccel" />
 
+    <!--
+        探测流量：只统计"当前是移动数据"期间的收发字节（口径见 TrafficMeter）。
+        每秒刷新一次，所以数字是实时爬的；长按清零。
+    -->
+    <TextView
+        android:id="@+id/tvTraffic"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:text="探测流量 移动数据 0 B · WiFi 0 B · 合计 0 B"
+        android:textColor="#8B949E"
+        android:textSize="13sp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/tvStatus" />
+
     <TextView
         android:id="@+id/tvWarn"
         android:layout_width="0dp"
@@ -73,7 +110,7 @@
         android:visibility="gone"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/tvStatus" />
+        app:layout_constraintTop_toBottomOf="@id/tvTraffic" />
 
     <Button
         android:id="@+id/btnRefresh"
