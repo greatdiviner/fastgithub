@@ -52,6 +52,9 @@ object NetworkKind {
         val profile = if (kind == Kind.MOBILE || metered) Profile.LEAN else Profile.STANDARD
         if (Profiles.set(profile)) {
             AppState.log("网络变为${if (profile == Profile.LEAN) "计费" else "不限量"}（$label），探测切到${profile.label}档")
+        } else if (Profiles.forceLean && profile == Profile.STANDARD) {
+            // 用户钉了"强制省流量"：判成不限量也不切回去，但要让他知道为什么没切
+            AppState.log("网络变为不限量（$label），但已强制省流量档，保持省流量档")
         }
     }
 }
