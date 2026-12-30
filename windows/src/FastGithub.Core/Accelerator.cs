@@ -336,7 +336,8 @@ public sealed class Accelerator : IDisposable
         // ---- 轮换复验计划（1.0.13）----
         var now = Now;
         var prev = _confirmed.TryGetValue(host, out var pv) ? pv : new List<ProbeResult>();
-        var confirmTtl = Profiles.ConfirmTtlMs;
+        // 只验 TLS+SAN 的族（RAW / ASSETS / PAGES）没有内容指纹可比，结论衰减慢，复验周期按 2 倍算。
+        var confirmTtl = Profiles.ConfirmTtlFor(hasHttpRule);
         var probeIPs = new List<string>();
         var probed = new HashSet<string>(StringComparer.Ordinal);
         var rateEligible = new HashSet<string>(StringComparer.Ordinal);
@@ -358,8 +359,9 @@ public sealed class Accelerator : IDisposable
 
         if (prev.Count == 0)
         {
-            // 冷启动：整池探一遍
-            foreach (var ip in usable) AddProbe(ip, true);
+            // 冷启动：先只探第一批（标准 8 / 省流量 4）。DNS 一次只回 6 条，
+            // 探到 6 条坐实就够用；不够再补第二批，剩下的交给后续轮次的探索。
+            foreach (var ip in usable.Take(Profiles.ColdStartBatch)) AddProbe(ip, true);
         }
         else
         {
@@ -411,6 +413,20 @@ public sealed class Accelerator : IDisposable
 
         var results = await ProbeAllRatedAsync(host, probeIPs, family, rateEligible, ct);
         results.AddRange(carried);
+
+        // 冷启动缺额补齐：第一批坐实不足 6 条时再补探第二批（最多补两波），
+        // 而不是一开始就把 24 个候选全探一遍。
+        if (prev.Count == 0)
+        {
+            for (var wave = 0; wave < 2 && results.Count(Trusted) < Profiles.DiscoverHealthy; wave++)
+            {
+                var next = usable.Where(ip => !probed.Contains(ip) && !IsBlacklisted(host, ip))
+                                 .Take(Profiles.ColdStartBatch).ToList();
+                if (next.Count == 0) break;
+                probed.UnionWith(next);
+                results.AddRange(await ProbeAllRatedAsync(host, next, family, new HashSet<string>(next), ct));
+            }
+        }
 
         // 本轮一条可信结论都没有 → 立即整池补探，失败路径上的流量该花就花。
         if (!results.Any(Trusted))
