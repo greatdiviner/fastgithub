@@ -83,6 +83,22 @@
         app:layout_constraintTop_toBottomOf="@id/switchAccel" />
 
     <!--
+        强制省流量：热点 / 5G CPE / 某些运营商 APN 会被系统判成不限量，
+        自动判档在这种情况下是错的，给用户一个能钉住的开关。
+    -->
+    <com.google.android.material.switchmaterial.SwitchMaterial
+        android:id="@+id/switchLean"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:text="@string/lean_label"
+        android:textColor="#E6EDF3"
+        android:textSize="15sp"
+        app:showText="false"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/tvStatus" />
+
+    <!--
         探测流量：只统计"当前是移动数据"期间的收发字节（口径见 TrafficMeter）。
         每秒刷新一次，所以数字是实时爬的；长按清零。
     -->
@@ -96,7 +112,7 @@
         android:textSize="13sp"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/tvStatus" />
+        app:layout_constraintTop_toBottomOf="@id/switchLean" />
 
     <TextView
         android:id="@+id/tvWarn"
