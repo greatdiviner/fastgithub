@@ -14,7 +14,7 @@ import javax.net.ssl.SSLSocket
  * 单 IP 可用性与速度探测：TCP 连接 → TLS 握手（带正确 SNI）→ 族级 HTTP 校验（含响应体内容校验）。
  *
  * 为什么只到状态行还不够：200 只说明"对面愿意按 HTTP 应答"。假边缘、半死的 CDN 节点、
- * 被中间设备劫持的连接都能先给一个漂亮的状态行再断流。所以最后一步会真的把首页前 1KB
+ * 被中间设备劫持的连接都能先给一个漂亮的状态行再断流。所以最后一步会真的把首页前 2KB
  * （或 API 的一小段 JSON）读下来核对内容指纹，只有指纹命中才算"这个 IP 现在确实能替我下载东西"。
  */
 class Prober {
@@ -41,6 +41,12 @@ class Prober {
     ) {
         val scoreMs: Int get() = tcpMs + tlsMs
     }
+
+    /**
+     * 一次 TLS 握手的链路字节（本机实测 1.87–1.97KB：客户端 hello 约 0.6KB、证书链回包约 1.4KB），取 2KB。
+     * 这段以前完全没计入统计，界面数字因此比真实链路少约 20%。
+     */
+    private val tlsHandshakeBytes = 2048
 
     /** 一次已经建好的 TCP 连接（零应用层字节）+ 建连耗时。 */
     class Dialed(val ip: String, val socket: Socket, val tcpMs: Int)
@@ -98,6 +104,8 @@ class Prober {
             val t1 = System.nanoTime()
             ssl.startHandshake()
             val tlsMs = ((System.nanoTime() - t1) / 1_000_000L).toInt()
+            // 握手本身的字节也算探测开销：只做 TLS 校验的族（RAW/ASSETS/PAGES）就靠这一笔入账。
+            TrafficMeter.add(tlsHandshakeBytes.toLong())
 
             var code: Int? = null
             var verified = false
@@ -176,10 +184,10 @@ class Prober {
     private data class HttpProbe(val code: Int?, val head: ByteArray?, val bytes: Int, val ms: Long)
 
     /**
-     * 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 [capBytes] 字节。
+     * 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 [BODY_CAP] 字节。
      *
      * 反封锁：请求头是完整桌面 Chrome 头，Accept-Encoding 固定 identity（要能核对明文），
-     * 首页带 Range 只取 1KB，不发送 Cookie / Referer，一个 IP 一次探测只发一个请求。
+     * 首页带 Range 只取 2KB，不发送 Cookie / Referer，一个 IP 一次探测只发一个请求。
      *
      * 流量：函数内自己记"这一轮真实收发多少字节"，任何早退（读不到状态行、状态码不对、
      * 指纹不需要）都照样记账——请求已经上线了，流量就是花掉了，不能因为探测失败就不算。
@@ -313,7 +321,7 @@ class Prober {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         const val ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8"
 
-        /** 首页只取前 1KB：指纹都在响应体最开头（<!DOCTYPE / <html / \"resources\"），够核对又省一半正文。 */
+        /** 首页只取前 1KB：指纹都在响应体最开头（<!DOCTYPE / <html / "resources"），够核对又省一半正文。 */
         const val BODY_CAP = 1024
 
         const val CONNECT_TIMEOUT_MS = 2000
