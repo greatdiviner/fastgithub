@@ -1,0 +1,8 @@
+# 下列目录是从 ../linux 同步来的平台无关代码，不入库（唯一真相源是 linux/）。
+internal/core/
+internal/server/
+internal/webui/
+internal/selftest/selftest.go
+
+# 构建产物
+dist/
