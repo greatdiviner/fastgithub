@@ -35,7 +35,9 @@ const (
 	dnsBudget     = 900 * time.Millisecond
 	// 一次应答给几条 A 记录：4 条（已按 /24 错开）。
 	// 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
-	maxAnswers   = 4
+	maxAnswers = 4
+	// AAAA 只回 2 条：Happy Eyeballs 先用排头那条，第二条留作一次重试。
+	v6Answers    = 2
 	upstreamWait = 2 * time.Second
 )
 
@@ -138,7 +140,7 @@ func runForeground(o runOptions) int {
 				Total:     log.Total(),
 				Version:   version,
 				Traffic:   core.Traffic.Overview(),
-				Health:    core.Health.Overview(),
+				Health:    healthWithV6(accel),
 			}
 		})
 		if err := ui.Start(o.web); err != nil {
@@ -160,6 +162,7 @@ func runForeground(o runOptions) int {
 	watcher := system.NewNetWatcher(10*time.Second, func() {
 		log.Infof("检测到网络变化，作废旧选路")
 		accel.OnNetworkChanged()
+		core.ResetV6Channel() // 新网络可能有 v6 出口，熔断必须一并作废
 		// 有人正在用才立刻重测；空闲时换网只作废、不烧流量，等下一个请求再叫醒。
 		if accel.Idle() < core.ActiveWindow() {
 			go accel.RefreshWarm()
@@ -182,6 +185,7 @@ func runForeground(o runOptions) int {
 			accel.NoteDemand()
 			go func() {
 				accel.OnNetworkChanged()
+				core.ResetV6Channel()
 				accel.RefreshWarm()
 			}()
 			continue
@@ -206,6 +210,7 @@ func runForeground(o runOptions) int {
 
 func banner(log *core.Logger, o runOptions) {
 	log.Infof("FastGithub for macOS 启动")
+	// e.g. 模式说明：只接管 DNS（不改 TLS、不做代理、不转发用户流量）
 	log.Infof("模式：只接管 DNS（不改 TLS、不做代理、不转发用户流量）")
 	log.Infof("监听 %s，%s", o.listen, ternary(o.noResolv, "不接管域名", "将接管 GitHub 系域名"))
 }
@@ -220,7 +225,7 @@ func ternary(c bool, a, b string) string {
 // makeHandler 是查询分发网关。
 //
 //	非加速域名 / 非 A·AAAA 查询 → 原样转发上游
-//	加速域名的 AAAA          → NODATA（把客户端逼到 IPv4）
+//	加速域名的 AAAA          → 实测可用的 v6（最多 2 条）；坐不实就 NODATA，让 HE 退回 v4
 //	加速域名的 A              → 选路结果（最多 4 条，前两条按 /24 错开）
 func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Upstream) server.Handler {
 	return func(query []byte) []byte {
@@ -242,13 +247,26 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 			}
 			return resp
 		}
+		// 上层真的在问 GitHub：这就是预热该不该跑的判据（A 与 AAAA 都算）
+		accel.NoteDemand()
+
 		if isAAAA {
-			// 加速域名只给 IPv4：给 v6 会让客户端绕过整套选路
-			return core.BuildResponse(q, nil, answerTTL, 0)
+			// Happy Eyeballs 的服务端一侧：客户端拿到 A 与 AAAA 会自己并行竞速，
+			// 我们只需保证给出的每条 AAAA 都是实测坐实过的。
+			// 拿不到（无 v6 出口 / 熔断中 / 该域名无 AAAA）就回 NODATA —— 这正是
+			// RFC 8305 期望的"这个族不可用"，客户端会立刻退回 A，不会卡住。
+			// 注意 v6 通道是**按需**探测的，不进预热循环：没有 v6 客户端的网络这块流量为 0。
+			v6ips := accel.ResolveAAAAWithin(host, dnsBudget)
+			if len(v6ips) > v6Answers {
+				v6ips = v6ips[:v6Answers]
+			}
+			if len(v6ips) == 0 {
+				return core.BuildResponse(q, nil, answerTTL, 0)
+			}
+			log.Infof("AAAA %s → %s", host, joinIPs(v6ips))
+			return core.BuildResponse(q, v6ips, answerTTL, 0)
 		}
 
-		// 上层真的在问 GitHub：这就是预热该不该跑的判据
-		accel.NoteDemand()
 		ips := accel.ResolveWithin(host, dnsBudget)
 		if len(ips) == 0 {
 			log.Warnf("%s 暂无可用 IP，回退上游", host)
@@ -263,6 +281,29 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 		}
 		return core.BuildResponse(q, ips, answerTTL, 0)
 	}
+}
+
+// healthWithV6 在连通率账本上补三个 IPv6 通道字段，面板和日志都能一眼看出
+// "v6 在不在用、还是被熔断了"。v6 是可选通道，不参与首选可用率计算。
+func healthWithV6(accel *core.Accelerator) map[string]any {
+	h := core.Health.Overview()
+	enabled, fuseFor, lastOK := accel.V6Status()
+	h["ipv6Enabled"] = enabled
+	if !enabled {
+		h["ipv6FusedForSec"] = int(fuseFor.Seconds())
+	}
+	if !lastOK.IsZero() {
+		h["ipv6LastOK"] = lastOK.Format("15:04:05")
+	}
+	return h
+}
+
+func joinIPs(ips []net.IP) string {
+	parts := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		parts = append(parts, ip.String())
+	}
+	return strings.Join(parts, "/")
 }
 
 func warmLoop(log *core.Logger, accel *core.Accelerator, stop <-chan struct{}) {
@@ -352,5 +393,3 @@ func dialSelf(addr string) error {
 	}
 	return nil
 }
-
-var _ = context.Background
