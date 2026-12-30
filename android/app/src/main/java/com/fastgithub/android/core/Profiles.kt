@@ -7,7 +7,7 @@ package com.fastgithub.android.core
  *   代价是排序精度略降、IP 结论更新略慢。
  * - [STANDARD]：不限量的 WiFi / 有线。保持原有强度。
  *
- * 三端（Android / Windows / Linux）同一张参数表，改任何一项都要三端同步。
+ * 四端（Android / Windows / Linux / macOS）同一张参数表，改任何一项都要四端同步。
  */
 enum class Profile(val label: String) {
     LEAN("省流量"),
@@ -21,6 +21,19 @@ object Profiles {
     var current: Profile = Profile.STANDARD
 
     val isLean: Boolean get() = current == Profile.LEAN
+
+    /**
+     * 用户手动"强制省流量"：钉死在省流量档，网络监听判成不限量也不切回去。
+     * 存在的理由：热点 / 5G CPE / 某些运营商 APN 会被判成不限量，那种场景下自动判档是错的。
+     */
+    @Volatile
+    var forceLean: Boolean = false
+        private set
+
+    fun setForceLean(on: Boolean) {
+        forceLean = on
+        if (on) set(Profile.LEAN)
+    }
 
     /** 一轮探测最多取多少个候选。 */
     val maxCandidates: Int get() = if (isLean) 12 else 24
@@ -47,7 +60,7 @@ object Profiles {
     val warmHosts: List<String>
         get() = if (isLean) listOf("github.com", "api.github.com", "raw.githubusercontent.com") else Domains.warmHosts
 
-    // ---- 轮换复验（Android 1.0.19 / Linux 1.0.12 / macOS 1.0.13）----
+    // ---- 轮换复验（Android 1.0.21 / Windows 1.0.14 / Linux 1.0.13 / macOS 1.0.14）----
     // 旧做法：每轮到点就把整池候选全量重探一遍、再给最快的几个各下一遍 32KB 测速。
     // 已经坐实的结论在几分钟内是稳定的：每轮只需复验首选 + 轮换几条最老的 + 少量探索。
 
@@ -66,8 +79,25 @@ object Profiles {
     /** 已坐实数量达到这个数就认为池子够用：探索降到隔轮 1 个，把流量省下来。 */
     const val DISCOVER_HEALTHY = 6
 
-    /** 切换档位；返回是否真的变了，供调用方打日志。 */
+    /**
+     * 冷启动第一批探几个：整池 24 个全探一遍是纯浪费——DNS 一次只回 6 条，
+     * 探到 6 条坐实就够用了，剩下的等后续几轮的探索慢慢补。标准 8 / 省流量 4。
+     */
+    val coldStartBatch: Int get() = if (isLean) 4 else 8
+
+    /**
+     * 只做 TLS+SAN 校验的族（RAW / ASSETS / PAGES）没有内容指纹可比，结论衰减更慢，
+     * 复验周期按 2 倍算。
+     */
+    fun confirmTtlFor(hasHttpRule: Boolean): Long =
+        if (hasHttpRule) confirmTtlMs else confirmTtlMs * 2
+
+    /** 连续这么多轮"首选坐实"之后，活跃期节奏放宽一倍；任何一次失败立刻回到原节奏。 */
+    const val HEALTHY_ROUNDS_BEFORE_SLOWDOWN = 3
+
+    /** 切换档位；返回是否真的变了，供调用方打日志。强制省流量期间忽略标准档请求。 */
     fun set(p: Profile): Boolean {
+        if (forceLean && p == Profile.STANDARD) return false
         if (current == p) return false
         current = p
         return true
