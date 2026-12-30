@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/greatdiviner/fastgithub/macos/internal/core"
 )
@@ -20,12 +21,16 @@ func All() []Case {
 	cases := []Case{
 		{"DNS：查询编码/解析往返", caseQueryRoundTrip},
 		{"DNS：应答构造后能解析出同一组 A 记录", caseAnswerRoundTrip},
-		{"DNS：AA AA 查询应答 NODATA（不入 A 记录）", caseAAAANodata},
+		{"DNS：AAAA 查询不混入 A 记录", caseAAAANodata},
+		{"DNS：AAAA 应答构造后能解析出同一组 v6 记录", caseAAAAAnswerRoundTrip},
+		{"DNS：A 查询不混入 AAAA 记录", caseANoV6},
 		{"DNS：跳过名字压缩指针（CNAME 前置）", caseCompressedName},
 		{"DNS：EDNS0 OPT 的 UDP 载荷被读到", caseEDNS},
 		{"域名族：精确、后缀、未知域名", caseFamilies},
 		{"候选池：种子齐备 / 去重 / 上限", casePool},
 		{"候选池：按族隔离", casePoolIsolation},
+		{"选路：应答按 /24 分组轮转错开", caseDiverseAnswers},
+		{"选路：自适应预算只放宽不收紧", caseAdaptiveBudget},
 	}
 	// 平台相关用例（接管/撤销系统解析配置）由 resolver_platform.go 提供：
 	// 两端机制不同（Linux 改 resolv.conf，macOS 写 /etc/resolver），所以
@@ -100,6 +105,51 @@ func caseAnswerRoundTrip() error {
 		if !got[i].Equal(ips[i]) {
 			return fmt.Errorf("第 %d 条 = %v，期望 %v", i, got[i], ips[i])
 		}
+	}
+	return nil
+}
+
+// caseAAAAAnswerRoundTrip：给 AAAA 查询塞 v6 地址，应答里必须是 AAAA + 16 字节 rdata，
+// 且能被 ParseAnswers(TypeAAAA) 原样读回。这是 v6 通道能被客户端看见的前提。
+func caseAAAAAnswerRoundTrip() error {
+	want := []net.IP{
+		net.ParseIP("2606:50c0:8000::154"),
+		net.ParseIP("2001:4860:4860::8888"),
+	}
+	q, err := core.ParseQuery(core.BuildQuery("github.com", core.TypeAAAA, 1232))
+	if err != nil {
+		return err
+	}
+	resp := core.BuildResponse(q, want, 60, 0)
+	if an := binary.BigEndian.Uint16(resp[6:]); an != 2 {
+		return fmt.Errorf("AAAA 应答 %d 条，期望 2", an)
+	}
+	got := core.ParseAnswers(resp, core.TypeAAAA)
+	if len(got) != len(want) {
+		return fmt.Errorf("解析出 %d 条 v6，期望 %d", len(got), len(want))
+	}
+	for i := range want {
+		if !got[i].Equal(want[i]) {
+			return fmt.Errorf("第 %d 条 = %s，期望 %s", i, got[i], want[i])
+		}
+	}
+	if v4 := core.ParseAnswers(resp, core.TypeA); len(v4) != 0 {
+		return fmt.Errorf("把 v6 应答当成 A 解析出了 %d 条", len(v4))
+	}
+	return nil
+}
+
+// caseANoV6：A 查询只回 v4，绝不把 v6 塞进 A 应答（客户端会把它当 4 字节地址读坏）。
+func caseANoV6() error {
+	q, err := core.ParseQuery(core.BuildQuery("github.com", core.TypeA, 1232))
+	if err != nil {
+		return err
+	}
+	mix := []net.IP{net.ParseIP("2606:50c0:8000::154"), net.IPv4(140, 82, 112, 5)}
+	resp := core.BuildResponse(q, mix, 60, 0)
+	got := core.ParseAnswers(resp, core.TypeA)
+	if len(got) != 1 || !got[0].Equal(net.IPv4(140, 82, 112, 5)) {
+		return fmt.Errorf("A 应答 = %v，期望只含 140.82.112.5", got)
 	}
 	return nil
 }
@@ -219,7 +269,7 @@ func casePool() error {
 	if n2 := len(p.Snapshot(core.FamilyWeb)); n2 != n1 {
 		return fmt.Errorf("重复加入后条目 %d → %d", n1, n2)
 	}
-	// 上限：洒 200 个
+	// 上限：灌 200 个
 	var many []net.IP
 	for i := 0; i < 200; i++ {
 		many = append(many, net.IPv4(10, 0, byte(i/256), byte(i%256)))
@@ -244,6 +294,37 @@ func casePoolIsolation() error {
 				return fmt.Errorf("族之间出现了共用 IP %v", w)
 			}
 		}
+	}
+	return nil
+}
+
+// caseDiverseAnswers：同段地址不能挤在应答前几条（客户端重试要分散到不同 /24）。
+func caseDiverseAnswers() error {
+	in := []net.IP{
+		net.ParseIP("1.1.1.1").To4(), net.ParseIP("1.1.1.2").To4(),
+		net.ParseIP("2.2.2.1").To4(), net.ParseIP("3.3.3.1").To4(),
+	}
+	got := core.DiversifyAnswers(in)
+	want := []string{"1.1.1.1", "2.2.2.1", "3.3.3.1", "1.1.1.2"}
+	if len(got) != len(want) {
+		return fmt.Errorf("长度不符：%d", len(got))
+	}
+	for i := range want {
+		if got[i].String() != want[i] {
+			return fmt.Errorf("第 %d 条 = %s，应为 %s", i+1, got[i], want[i])
+		}
+	}
+	return nil
+}
+
+// caseAdaptiveBudget：快网保持基准预算，慢网放宽但有上限。
+func caseAdaptiveBudget() error {
+	base := 900 * time.Millisecond
+	if b := core.ProfileAdaptiveBudget(base, 30*time.Millisecond); b != base {
+		return fmt.Errorf("快网预算被改成了 %v", b)
+	}
+	if b := core.ProfileAdaptiveBudget(base, 250*time.Millisecond); b <= base || b > 2500*time.Millisecond {
+		return fmt.Errorf("慢网预算越界：%v", b)
 	}
 	return nil
 }
