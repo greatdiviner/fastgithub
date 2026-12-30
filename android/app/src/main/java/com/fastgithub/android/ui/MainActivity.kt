@@ -154,8 +154,8 @@ class MainActivity : AppCompatActivity() {
             // 这样开关自己那条日志里的 mode 就是真实结果，也避免下一拍刷新再补一条。
             if (!checked) NetworkKind.refresh(getSystemService(ConnectivityManager::class.java), quiet = true)
             AppState.log(
-                if (checked) "强制省流量：开 mode=${Profiles.modeKey} interval=${WarmScheduler.activeIntervalNowMs / 1000}s"
-                else "强制省流量：关 mode=${Profiles.modeKey}"
+                if (checked) "省流量模式：开 mode=${Profiles.modeKey} interval=${WarmScheduler.activeIntervalNowMs / 1000}s"
+                else "省流量模式：关 mode=${Profiles.modeKey}"
             )
         }
     }
@@ -251,6 +251,10 @@ class MainActivity : AppCompatActivity() {
      */
     private fun renderTraffic() {
         NetworkKind.refresh(getSystemService(ConnectivityManager::class.java))
+        // 移动网络只能是省流量档，开关不可操作；WiFi / 有线下才由用户选择开或关
+        val onMobile = TrafficMeter.kind() == TrafficMeter.Kind.MOBILE
+        b.switchLean.isEnabled = !onMobile
+        b.switchLean.alpha = if (onMobile) 0.5f else 1f
         val mobile = TrafficMeter.formatBytes(TrafficMeter.mobileBytes())
         val wifi = TrafficMeter.formatBytes(TrafficMeter.wifiBytes())
         val total = TrafficMeter.formatBytes(TrafficMeter.totalBytes())

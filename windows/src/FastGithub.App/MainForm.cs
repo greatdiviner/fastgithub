@@ -714,6 +714,7 @@ public sealed class MainForm : Form
     private void UpdateTrafficLine()
     {
         NetworkKindWatcher.Refresh();
+        UpdateLeanButton();
         _traffic.Text = TrafficMeter.Summary() + Environment.NewLine + TrafficMeter.Detail()
             + Environment.NewLine
             + $"首选可用 {HealthStats.PreferredRateText()}（{HealthStats.PreferredOk}/{HealthStats.Served} 轮）";
@@ -762,7 +763,10 @@ public sealed class MainForm : Form
 
     private void UpdateLeanButton()
     {
-        _lean.Text = Profiles.ForceLean ? "省流量档：开" : "省流量档：关";
+        var mobileNet = TrafficMeter.Kind == TrafficMeter.NetKind.Mobile;
+        // 移动网络只能是省流量档，开关不可操作；WiFi / 有线下才由用户选择开或关
+        _lean.Enabled = !mobileNet;
+        _lean.Text = mobileNet ? "移动网络·始终省流" : (Profiles.ForceLean ? "WiFi 省流：开" : "WiFi 省流：关");
         _lean.FlatAppearance.BorderColor = Profiles.ForceLean ? Color.FromArgb(0x38, 0x8B, 0xFD) : Color.FromArgb(0x30, 0x36, 0x3D);
     }
 
@@ -776,8 +780,8 @@ public sealed class MainForm : Form
         SettingsSave(on);
         UpdateLeanButton();
         Log(on
-            ? $"强制省流量：开 mode={Profiles.ModeKey} interval={WarmScheduler.ActiveIntervalNowMs / 1000}s"
-            : $"强制省流量：关 mode={Profiles.ModeKey}");
+            ? $"省流量模式：开 mode={Profiles.ModeKey} interval={WarmScheduler.ActiveIntervalNowMs / 1000}s"
+            : $"省流量模式：关 mode={Profiles.ModeKey}");
     }
 
     private void OnTrafficReset(object sender, EventArgs e)

@@ -22,8 +22,9 @@ const (
 var (
 	profileMu      sync.RWMutex
 	currentProfile = ProfileStandard
-	// forceLean 是用户手动钉住的"强制省流量"：热点 / 5G CPE / 某些运营商 APN 会被判成
-	// 不限量网络，自动判档在这种场景下是错的，只能让用户自己钉住。
+	// forceLean 是用户在 WiFi / 有线下选择的"省流量模式"：打开则钉死在省流量档。
+	// 移动网络（蜂窝）无论此开关如何都只能是省流量档；这个开关只影响 WiFi / 有线
+	// （热点 / 5G CPE 会被判成不限量，那种场景需要手动钉住）。
 	forceLean bool
 )
 

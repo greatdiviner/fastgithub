@@ -26,8 +26,9 @@ object Profiles {
     val modeKey: String get() = if (current == Profile.LEAN) "lean" else "standard"
 
     /**
-     * 用户手动"强制省流量"：钉死在省流量档，网络监听判成不限量也不切回去。
-     * 存在的理由：热点 / 5G CPE / 某些运营商 APN 会被判成不限量，那种场景下自动判档是错的。
+     * 用户在 WiFi / 有线下的"省流量模式"选择：打开则钉死在省流量档。
+     * 移动网络（蜂窝 / 计费热点）无论此开关如何都只能是省流量档；
+     * 这个开关只影响 WiFi / 有线（热点 / 5G CPE 可能被判成不限量，需要手动钉住）。
      */
     @Volatile
     var forceLean: Boolean = false

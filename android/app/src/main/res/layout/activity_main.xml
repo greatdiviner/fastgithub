@@ -83,8 +83,8 @@
         app:layout_constraintTop_toBottomOf="@id/switchAccel" />
 
     <!--
-        强制省流量：热点 / 5G CPE / 某些运营商 APN 会被系统判成不限量，
-        自动判档在这种情况下是错的，给用户一个能钉住的开关。
+        省流量模式：移动网络（蜂窝 / 计费热点）始终省流，无法切到标准档；
+        这里只管 WiFi / 有线下要不要也用省流档（热点 / 5G CPE 可能被判成不限量）。
     -->
     <com.google.android.material.switchmaterial.SwitchMaterial
         android:id="@+id/switchLean"

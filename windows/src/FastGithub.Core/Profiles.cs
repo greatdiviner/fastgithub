@@ -22,9 +22,9 @@ public static class Profiles
     public static bool IsLean => _current == Profile.Lean;
 
     /// <summary>
-    /// 用户手动"强制省流量"：钉死在省流量档，网络监听判成不限量也不切回去。
-    /// 存在的理由：桌面端判不出蜂窝，手机热点 / 5G CPE / 某些运营商 APN 会被当成 WiFi 走标准档，
-    /// 那种场景下自动判档是错的，只能让用户自己钉住。
+    /// 用户在 WiFi / 有线下的"省流量模式"选择：打开则钉死在省流量档。
+    /// 移动网络（WWAN 蜂窝）无论此开关如何都只能是省流量档；
+    /// 这个开关只影响 WiFi / 有线（手机热点 / 5G CPE 会被当成 WiFi，需要手动钉住）。
     /// </summary>
     public static bool ForceLean { get; private set; }
 
