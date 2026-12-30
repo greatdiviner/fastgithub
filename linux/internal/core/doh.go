@@ -17,6 +17,9 @@ import (
 // 为什么用 DoH 而不是普通 UDP DNS：普通 53 在这个场景里常常被污染或劫持，
 // 拿到的候选全是错的。DoH 走 443 + TLS，能拿到相对可信的解析结果，我们再
 // 对结果做实测——两者结合才可靠：DoH 负责"给候选"，探测负责"验真伪"。
+// dohReqOverhead 是 TLS 上的 HTTP 请求行与各头部的估算字节数。
+const dohReqOverhead = 360
+
 var DefaultDoHEndpoints = []string{
 	"https://dns.alidns.com/dns-query",
 	"https://doh.pub/dns-query",
@@ -99,6 +102,12 @@ func (d *DohClient) Query(ctx context.Context, host string) ([]net.IP, error) {
 
 func (d *DohClient) queryOne(ctx context.Context, endpoint, host string) ([]net.IP, error) {
 	msg := BuildQuery(host, TypeA, 1232)
+
+	// DoH 的请求头（请求行 + content-type/accept/host）与 POST 报文也是真实流量；
+	// 失败也要记——请求已经发出去了。
+	received := 0
+	defer func() { Traffic.Add(int64(dohReqOverhead + len(msg) + received)) }()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(msg))
 	if err != nil {
 		return nil, err
@@ -115,6 +124,7 @@ func (d *DohClient) queryOne(ctx context.Context, endpoint, host string) ([]net.
 		return nil, fmt.Errorf("%s: http %d", endpoint, resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	received = len(body)
 	if err != nil {
 		return nil, err
 	}

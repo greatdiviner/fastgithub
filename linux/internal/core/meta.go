@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"math/rand"
 	"net"
 	"sync"
@@ -13,6 +14,9 @@ import (
 //
 // 6 小时节流：这个接口是 GitHub 官方文档化的，但没必要频繁拉——
 // 网段变化以月为单位，频繁请求只会给 API 添噪声。
+// metaReqOverhead 是 /meta 的请求行与头部（Accept / UA / Host）估算值。
+const metaReqOverhead = 260
+
 type GithubMeta struct {
 	bypass *Bypass
 	mu     sync.Mutex
@@ -64,8 +68,14 @@ func (g *GithubMeta) Sync(ctx context.Context, pool *IpPool, force bool) error {
 	if resp.StatusCode != 200 {
 		return errBadMeta(resp.StatusCode)
 	}
+	// /meta 的响应体就是几 KB 的网段表：先整块读下来（顺手记账），再解析。
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return err
+	}
+	Traffic.Add(int64(metaReqOverhead + len(raw)))
 	var m metaResp
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+	if err := json.Unmarshal(raw, &m); err != nil {
 		return err
 	}
 
