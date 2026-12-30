@@ -29,7 +29,10 @@ DNS 解析域名 → TCP 连到某个 IP:443 → TLS 握手(SNI=域名, 校验�
         ┌──────────────────┬───────────────────────┬────────────────────┐
   非加速域名/非A·AAAA       加速域名 AAAA           加速域名 A
         ▼                  ▼                       ▼
-  Upstream.Forward      NODATA 应答          Accelerator.ResolveWithin(900ms)
+  Upstream.Forward   ResolveAAAAWithin(900ms)   Accelerator.ResolveWithin(900ms)
+                    按需探测 v6（≤6 候选）              │
+                    坐实 → 回 2 条 AAAA；            缓存命中 → 返回
+                    否则 NODATA（HE 退回 v4）
   (真实上游 DNS)        (ANCOUNT=0)                    │
                                          缓存命中 → 返回     未命中 → 全量选路
                                                                 │
@@ -87,7 +90,7 @@ DNS 解析域名 → TCP 连到某个 IP:443 → TLS 握手(SNI=域名, 校验�
 1. `Install` 之前必须已快照真实上游；顺序反了就是自环。
 2. `UpstreamCandidates()` 必须排除自身监听地址。
 3. 非加速域名必须转发上游 —— 漏一条就等于让全机 DNS 失效。
-4. 加速域名的 AAAA 必须 NODATA。
+4. 加速域名的 AAAA 只允许回**实测坐实过**的 v6（≤2 条）；一条坐不实必须 NODATA，绝不拿未验证地址凑数（凑数会让 Happy Eyeballs 掉进失败分支，比不给更慢）。
 5. DNS worker 里任何外部调用必须有超时（当前 900ms / 上游 2s）。
 6. `/etc/resolv.conf` 的写入必须保留 `search` / `options`。
 7. 面板只绑 `127.0.0.1`，POST 必须同源校验；除"重新测速"外不得提供任何写接口。
@@ -130,7 +133,7 @@ DNS 解析域名 → TCP 连到某个 IP:443 → TLS 握手(SNI=域名, 校验�
 
 - Windows：`NetworkChange.NetworkAddressChanged` + 1.5 s 防抖计时器，回调里换 `UpstreamForwarder.Update(...)` 的上游表再预热；手动"刷新 IP 池"改为**先作废再预热**（原顺序会把自己刚测好的结果立刻清掉）。
 - Linux：`/proc/net/route` 指纹 10 s 轮询，回调里 `OnNetworkChanged` + `go RefreshWarm()` + 从备份配置重读上游；`SIGHUP` 走同一路径。
-- Android：`registerDefaultNetworkCallback` 的 `available/lost/caps`，按 `(事件, 网络)` 指纹去重 + 800 ms 防抖，回调里 `upstream.refresh()` → `onNetworkChanged()` → `scope.launch { refreshWarm() }`。
+- Android：`registerDefaultNetworkCallback` 的 `available/lost/caps`，按 `(事件, 网络)` 指纹去重 + 800 ms 防抖，回调里 `upstream.refresh()`  `onNetworkChanged()` → `scope.launch { refreshWarm() }`。
 
 ### 2. 日志跟随：静止 10 秒自动回底
 
@@ -314,5 +317,64 @@ Linux 没有 Windows 的连接费用查询、也没有 Android 的 `Connectivity
 
 ### 本轮没做（需要用户拍板）
 
-- **IPv6 + Happy Eyeballs**：需要探测 IPv6 候选并在 PTR/A 应答中增加 AAAA，探测侧会增加约 1/3 候选量，不是零净增。
+- ~~IPv6 + Happy Eyeballs~~ **已做（1.0.11）**：见下节。
+
+### IPv6 通道（1.0.11 新增）
+
+Happy Eyeballs 是**客户端**行为：浏览器/curl 拿到 A 与 AAAA 后自己并行建连、谁先成功用谁。所以我们不需要自己竞速，只需要保证"给出去的每条 AAAA 都是真能连上的"。四道闸门：
+
+1. **按需**：只有客户端真的发 AAAA 查询才探 v6，不进预热循环。无 v6 客户端的网络流量净增 0。
+2. **坐实**：与 v4 同一套四段校验（TCP → TLS SNI=host → HTTP 状态行 → 真读 2KB 指纹），只回 Verified 或至少握手成功的，最多 2 条。
+3. **熔断**：连续 2 轮"有候选但一条都不可达"= 当前网络没有 v6 出口，停探 30 分钟；有候选为 0（域名本身无 AAAA）不计入熔断，按域名负缓存 2 分钟。
+4. **零测速**：v6 不做 32KB 定量测速（AAAA 只回 2 条，按"坐实 > 握手时延"排序就够），省掉 2×32KB。
+
+参数：每源配额 3、候选上限 6、应答条数 2、熔断 30 分钟、无候选负缓存 2 分钟、探测预算 900ms（与 v4 同一预算）。
+
+未做的部分（诚实记录）：v6 目前只在 Go 两端（Linux / macOS）落地，Android（Kotlin）/ Windows（C#）对 AAAA 仍一律 NODATA —— 这两端等价于"该族不可用"，HE 会直接退回 IPv4，行为与之前完全一致、无流量增长，待下一轮补齐。
 - **传输层兜底（代理 / 隧道）**：用户已明确拒绝代理、镜像前缀、免费 VPN，且违反"不改 TLS、不做代理"边界。
+
+---
+
+## 轮换复验与降流量（1.0.12）
+
+### 为什么旧版稳态流量大
+
+旧 compute() 每轮对整池候选（标准档 24 条）全量重探，再对最快 4 条重开一次 TCP+TLS 做 32KB 定量测速。一轮里每个候选 ≈ 握手 5–6KB + 2KB 正文，测速候选再多一次握手 + 32KB —— 而 120 秒的 TTL / 60 秒的预热节奏意味着**稳态下每 60 秒就重来一遍**。可"已坐实"的结论在几分钟内是稳定的。
+
+### 新流程（每域名）
+
+1. **账本**：`Accelerator.confirmed[host] = []*Result`（按上轮最终顺序）。每条带 `VerifiedAt`（坐实时刻）与 `RateAt`（测速时刻）。
+2. **计划**：
+   - 首选（`prev[0]`）：每轮复验；仅当 `RateAt` 为空或超过 `ProfileRateTTL` 才重新测速。
+   - 其余已坐实：`VerifiedAt` 最老的先排；`age > confirmTTL` 必验，`age > confirmTTL/2` 且预算内（`ProfileReverifyPerRound`，含首选）轮换复验；否则原样沿用（carry）。
+   - 探索：候选里"从未坐实过"的，按 `usable` 顺序每轮最多 `ProfileDiscoverPerRound` 个（省流量档 1、标准档 2）；已坐实 ≥6 条时降到隔轮 1 个。
+   - 冷启动（无账本）：整池探一遍，与原行为一致。
+3. **兜底**：本轮结果里没有任何"可信结论"（首选挂了、轮换全灭、冷启动全灭）→ 立即把没探过的候选整池补探；再不行走原有跨族借用与"系统 > 公共 > DoH"兜底列表。
+4. **排序与稳定**：内容坐实 > 平滑吞吐（新值 2 : 旧值 1 加权）> 握手时延；首选迟滞（仍坐实且吞吐 ≥ 最佳 60% 则保持第一）。
+5. **写回**：`chosen` 里可信的结果按顺序写入账本；`store()` 落盘 `pool-cache.json`（仅 verified 条目）。
+
+### 两阶段探测（测速复用连接）
+
+`probeAll`：① 并发 TCP 建连（零应用层字节，失败即拉黑）；② 按建连耗时挑出 `ProfileRateCandidates` 个"需要测速"（新候选 / 测速过期的首选），把**已建好的连接**交给 `ProbeConn` 做 TLS + HTTP（测速对象读满 32KB/16KB，其余只读 1KB 指纹）。旧版测速要重新 dial + TLS，现在一次握手到底。
+
+### 参数（`profiles.go`，两档）
+
+| 参数 | 标准档 | 省流量档 |
+| --- | --- | --- |
+| `ProfileConfirmTTL` | 5 分钟 | 8 分钟 |
+| `ProfileReverifyPerRound` | 6 | 3 |
+| `ProfileDiscoverPerRound` | 2（健康时隔轮 1） | 1（健康时隔轮 1） |
+| `ProfileRateTTL` | 10 分钟 | 15 分钟 |
+| DNS 预算 | `clamp(3×EWMA+400ms, 900ms, 2500ms)` | 同左 |
+| 应答条数 | 6（全部 /24 轮转错开） | 6 |
+
+### 实测（Linux，2026-12-30，本机 WiFi/有线）
+
+- 冷启动第一轮（6 个热点域名）：**82.1 KB**
+- 稳态每轮（6 个热点域名，每域名"本轮测 1"）：**20.3 KB**（旧版同场景量级：单域名 ~200KB、六域名 ~1MB）
+- 重启恢复：日志出现"已加载上次坐实的可用池"，首个查询秒回；第一轮每域名仅"本轮测 1"。
+- 账本：`preferred 100%（12/12 轮）`，首选稳定。
+
+### 未落地的端
+
+Android / Windows 未移植（本环境无 Android SDK / dotnet 工具链）。它们保持旧行为：整池重探、4 条应答、无落盘池——功能不受影响。
