@@ -53,6 +53,11 @@ func (d *DohClient) Endpoints() []string {
 
 // Query 并发问所有端点，合并去重后返回。任何一个成功即可。
 func (d *DohClient) Query(ctx context.Context, host string) ([]net.IP, error) {
+	return d.QueryType(ctx, host, TypeA)
+}
+
+// QueryType 与 Query 相同，但可指定记录类型（AAAA 用于 IPv6 候选）。
+func (d *DohClient) QueryType(ctx context.Context, host string, qtype uint16) ([]net.IP, error) {
 	eps := d.Endpoints()
 	type res struct {
 		ips []net.IP
@@ -61,7 +66,7 @@ func (d *DohClient) Query(ctx context.Context, host string) ([]net.IP, error) {
 	ch := make(chan res, len(eps))
 	for _, ep := range eps {
 		go func(ep string) {
-			ips, err := d.queryOne(ctx, ep, host)
+			ips, err := d.queryOne(ctx, ep, host, qtype)
 			ch <- res{ips, err}
 		}(ep)
 	}
@@ -100,8 +105,8 @@ func (d *DohClient) Query(ctx context.Context, host string) ([]net.IP, error) {
 	return out, nil
 }
 
-func (d *DohClient) queryOne(ctx context.Context, endpoint, host string) ([]net.IP, error) {
-	msg := BuildQuery(host, TypeA, 1232)
+func (d *DohClient) queryOne(ctx context.Context, endpoint, host string, qtype uint16) ([]net.IP, error) {
+	msg := BuildQuery(host, qtype, 1232)
 
 	// DoH 的请求头（请求行 + content-type/accept/host）与 POST 报文也是真实流量；
 	// 失败也要记——请求已经发出去了。
@@ -131,9 +136,9 @@ func (d *DohClient) queryOne(ctx context.Context, endpoint, host string) ([]net.
 	if rcode := ParseRCode(body); rcode != 0 {
 		return nil, fmt.Errorf("%s: rcode %d", endpoint, rcode)
 	}
-	ips := ParseAAnswers(body)
+	ips := ParseAnswers(body, qtype)
 	if len(ips) == 0 {
-		return nil, fmt.Errorf("%s: no A record", endpoint)
+		return nil, fmt.Errorf("%s: no record for type %d", endpoint, qtype)
 	}
 	return ips, nil
 }
@@ -143,7 +148,7 @@ func (d *DohClient) Warmup(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	for _, ep := range d.Endpoints() {
-		if _, err := d.queryOne(ctx, ep, "github.com"); err == nil {
+		if _, err := d.queryOne(ctx, ep, "github.com", TypeA); err == nil {
 			return ep, nil
 		}
 	}
