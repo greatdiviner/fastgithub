@@ -33,9 +33,9 @@ const (
 	defaultListen = "127.0.0.1:53"
 	answerTTL     = 60 // DNS 应答 TTL（秒），与内部缓存对齐
 	dnsBudget     = 900 * time.Millisecond
-	// 一次应答给几条 A 记录：4 条（已按 /24 错开）。
-	// 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
-	maxAnswers = 4
+	// 一次应答给几条 A 记录：6 条，全部按 /24 分组轮转错开（1.0.12）。
+	// 客户端对同族多条地址会自行重试/并行，多给几条已坐实的备胎是零流量的成功率。
+	maxAnswers = 6
 	// AAAA 只回 2 条：Happy Eyeballs 先用排头那条，第二条留作一次重试。
 	v6Answers    = 2
 	upstreamWait = 2 * time.Second
@@ -98,6 +98,8 @@ func runForeground(o runOptions) int {
 	bypass := core.NewBypass(upstreamServers)
 	pool := core.NewIpPool()
 	accel := core.NewAccelerator(log, bypass, pool)
+	// 上次坐实的可用池落盘：启动即秒开、省掉一轮冷启动探测（换网/退出会自动清）
+	accel.SetPoolCachePath(filepath.Join(filepath.Dir(st.StatePath), "pool-cache.json"))
 	if len(o.doh) > 0 {
 		accel.Doh().SetEndpoints(o.doh)
 	}
@@ -224,8 +226,8 @@ func ternary(c bool, a, b string) string {
 // makeHandler 是查询分发网关。
 //
 //	非加速域名 / 非 A·AAAA 查询 → 原样转发上游
-//	加速域名的 AAAA          → 实测可用的 v6（最多 2 条）；一条坐不实就 NODATA，让 Happy Eyeballs 退回 v4
-//	加速域名的 A              → 选路结果（最多 4 条）
+//	加速域名的 AAAA          → 坐实过的 v6 地址（最多 2 条）；拿不到就 NODATA
+//	加速域名的 A              → 选路结果（最多 6 条，全部按 /24 分组轮转错开）
 func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Upstream) server.Handler {
 	return func(query []byte) []byte {
 		q, err := core.ParseQuery(query)
@@ -255,7 +257,7 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 			// 拿不到（无 v6 出口 / 熔断中 / 该域名无 AAAA）就回 NODATA —— 这正是
 			// RFC 8305 期望的"这个族不可用"，客户端会立刻退回 A，不会卡住。
 			// 注意 v6 通道是**按需**探测的，不进预热循环：没有 v6 客户端的网络这块流量为 0。
-			v6ips := accel.ResolveAAAAWithin(host, dnsBudget)
+			v6ips := accel.ResolveAAAAWithin(host, accel.BudgetFor(dnsBudget))
 			if len(v6ips) > v6Answers {
 				v6ips = v6ips[:v6Answers]
 			}
@@ -266,7 +268,7 @@ func makeHandler(log *core.Logger, accel *core.Accelerator, upstream *server.Ups
 			return core.BuildResponse(q, v6ips, answerTTL, 0)
 		}
 
-		ips := accel.ResolveWithin(host, dnsBudget)
+		ips := accel.ResolveWithin(host, accel.BudgetFor(dnsBudget))
 		if len(ips) == 0 {
 			log.Warnf("%s 暂无可用 IP，回退上游", host)
 			resp, err := upstream.Forward(query, upstreamWait)
@@ -385,6 +387,9 @@ func dialSelf(addr string) error {
 	n, err := c.Read(buf)
 	if err != nil {
 		return err
+	}
+	if err < 12 {
+		return nil
 	}
 	if n < 12 {
 		return fmt.Errorf("short response")

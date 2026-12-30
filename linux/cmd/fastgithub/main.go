@@ -11,7 +11,7 @@ import (
 	"github.com/greatdiviner/fastgithub/linux/internal/system"
 )
 
-const version = "1.0.11"
+const version = "1.0.12"
 
 const usage = `FastGithub for Linux %s —— 只接管 DNS 的 GitHub 加速器
 
