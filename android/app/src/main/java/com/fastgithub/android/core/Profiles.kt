@@ -47,10 +47,40 @@ object Profiles {
     val warmHosts: List<String>
         get() = if (isLean) listOf("github.com", "api.github.com", "raw.githubusercontent.com") else Domains.warmHosts
 
+    // ---- 轮换复验（Android 1.0.19 / Linux 1.0.12 / macOS 1.0.13）----
+    // 旧做法：每轮到点就把整池候选全量重探一遍、再给最快的几个各下一遍 32KB 测速。
+    // 已经坐实的结论在几分钟内是稳定的：每轮只需复验首选 + 轮换几条最老的 + 少量探索。
+
+    /** 一条"已坐实"结论可以信多久（超过就安排轮换复验）。 */
+    val confirmTtlMs: Long get() = if (isLean) 8 * 60_000L else 5 * 60_000L
+
+    /** 每轮最多复验几条已坐实结论（含首选那一条）。 */
+    val reverifyPerRound: Int get() = if (isLean) 3 else 6
+
+    /** 每轮最多探索几个"还没坐实过"的新候选。 */
+    val discoverPerRound: Int get() = if (isLean) 1 else 2
+
+    /** 定量测速结论的有效期：期内不再重复下载 32KB。 */
+    val rateTtlMs: Long get() = if (isLean) 15 * 60_000L else 10 * 60_000L
+
+    /** 已坐实数量达到这个数就认为池子够用：探索降到隔轮 1 个，把流量省下来。 */
+    const val DISCOVER_HEALTHY = 6
+
     /** 切换档位；返回是否真的变了，供调用方打日志。 */
     fun set(p: Profile): Boolean {
         if (current == p) return false
         current = p
         return true
+    }
+
+    /**
+     * 按实测握手时延给出 DNS 应答预算：慢网（RTT 200ms+）里 900ms 连 TCP+TLS+HTTP 都不够，
+     * 会把真可用的 IP 误判为不可用。慢网放宽（最多 2.5s，仍远小于客户端 5s 重试），快网保持 900ms。
+     * 只花时间不花字节。
+     */
+    fun adaptiveBudget(baseMs: Long, ewmaMs: Long): Long {
+        if (ewmaMs <= 0L) return baseMs
+        val b = 3 * ewmaMs + 400L
+        return b.coerceIn(baseMs, 2500L)
     }
 }

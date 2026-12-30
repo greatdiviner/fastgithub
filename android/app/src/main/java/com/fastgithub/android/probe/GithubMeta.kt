@@ -8,6 +8,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
@@ -26,18 +27,33 @@ class GithubMeta {
     @Volatile
     private var lastSyncAt = 0L
 
+    /** 最近一次 200 响应带的 ETag；条件请求带上它，网段没变时服务端回 304（零正文）。 */
+    @Volatile
+    private var etag: String? = null
+
+    /** ETag 落盘文件（由 VPN 服务注入 filesDir/meta-etag.txt）；为空时只在内存里记。 */
+    @Volatile
+    var etagFile: File? = null
+
     /** 内部节流：真实同步间隔 ≥ 6 小时。 */
     suspend fun sync(pool: IpPool, force: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         if (!force && now - lastSyncAt < SYNC_INTERVAL_MS) return@withContext false
+        if (etag == null) etag = runCatching { etagFile?.takeIf { it.isFile }?.readText()?.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
 
         runCatching {
-            val req = Request.Builder()
+            val b = Request.Builder()
                 .url("https://api.github.com/meta")
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "FastGithubAndroid")
-                .build()
-            client.newCall(req).execute().use { resp ->
+            etag?.let { b.header("If-None-Match", it) }
+            client.newCall(b.build()).execute().use { resp ->
+                if (resp.code == 304) {
+                    // 网段没变：没有正文，只记一次请求头开销，也算同步过了
+                    TrafficMeter.add((META_REQ_OVERHEAD + 200).toLong())
+                    lastSyncAt = System.currentTimeMillis()
+                    return@use true
+                }
                 if (!resp.isSuccessful) return@use false
                 val text = resp.body?.string() ?: return@use false
                 // /meta 的响应体就是几 KB 的网段表，同步一次记一次（非移动数据期间会被丢弃）
@@ -48,6 +64,10 @@ class GithubMeta {
                 inject(obj.optJSONArray("api"), Family.API, pool)
                 inject(obj.optJSONArray("pages"), Family.PAGES, pool)
 
+                resp.header("ETag")?.let { tag ->
+                    etag = tag
+                    runCatching { etagFile?.writeText(tag) }
+                }
                 lastSyncAt = System.currentTimeMillis()
                 true
             }
