@@ -12,7 +12,7 @@ import (
 	"github.com/greatdiviner/fastgithub/macos/internal/system"
 )
 
-const version = "1.0.14"
+const version = "1.0.15"
 
 const usage = `FastGithub for macOS %s —— 只接管 DNS 的 GitHub 加速器
 
@@ -33,7 +33,6 @@ run 的选项：
   --log-file <path>       日志文件（默认 /var/log/fastgithub.log）
   --web <addr>            本地面板地址（默认 127.0.0.1:8787；传空串关闭）
   --resolver-dir <path>   自定义 /etc/resolver 目录（测试用）
-  --force-lean            强制省流量档（忽略网络类型的自动判档）
   --verbose               打印选路细节
 `
 
@@ -174,7 +173,7 @@ func cmdInstall() int {
 func cmdUninstall() int {
 	rc := system.DefaultResolver()
 	if err := system.UninstallService(rc.Restore, func(s string) { fmt.Println("  " + s) }); err != nil {
-		fmt.Fprintln(os.Stderr, "卸载失败：%v\n", err)
+		fmt.Fprintf(os.Stderr, "卸载失败：%v\n", err)
 		return 1
 	}
 	return 0
