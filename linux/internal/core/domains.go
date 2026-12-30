@@ -16,6 +16,12 @@ const (
 	FamilyPages    Family = "PAGES"
 )
 
+// AllFamilies 全部族。跨族借用候选时用来遍历"其它族"的地址池。
+var AllFamilies = []Family{
+	FamilyWeb, FamilyAPI, FamilyCodeload, FamilyUploads,
+	FamilyRaw, FamilyAssets, FamilyPages,
+}
+
 // Verdict 是族级 HTTP 校验的结果判定。
 type Verdict int
 
