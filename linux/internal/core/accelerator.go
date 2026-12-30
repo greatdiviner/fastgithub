@@ -43,6 +43,15 @@ type Accelerator struct {
 	probeSem chan struct{}
 	// singleflight 的互斥表本身也需要一把锁
 	locksMu sync.Mutex
+
+	// confirmed 是"已坐实结论"的轮换复验账本（host → 按排名排好的结果）。
+	// 有了它，每轮只需要复验首选 + 轮换几条最老的 + 少量探索，不必把整池 24 个重探一遍。
+	confMu    sync.Mutex
+	confirmed map[string][]*Result
+	roundSeq  map[string]int
+	// 成功探测的握手时延 EWMA（毫秒），给自适应 DNS 预算用。
+	latMu   sync.Mutex
+	latEWMA float64
 }
 
 // NoteDemand 上层来查加速域名时调用（每次 DNS 查询，不是预热自己）。
@@ -80,6 +89,8 @@ type entry struct {
 	ips []net.IP
 	at  time.Time
 	ttl time.Duration
+	// verified 表示这份答案来自"至少一条坐实结果"的选路（落盘时只持久化这类）。
+	verified bool
 }
 
 // 与 Windows / Android 版一致的参数：改任何一项都要同步三端文档。
@@ -118,6 +129,8 @@ func NewAccelerator(log *Logger, bypass *Bypass, pool *IpPool) *Accelerator {
 		negatives:    make(map[string]time.Time, 32),
 		staleHosts:   map[string]struct{}{},
 		probeSem:     make(chan struct{}, probeParallel),
+		confirmed:    make(map[string][]*Result, 16),
+		roundSeq:     make(map[string]int, 16),
 	}
 }
 
@@ -272,15 +285,159 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 		}
 	}
 
-	results := a.probeAll(ctx, host, usable, fam)
+	canConfirm := len(Rules[fam].Needles) > 0
+	trustedFn := func(r *Result) bool {
+		if r == nil {
+			return false
+		}
+		if !canConfirm {
+			return r.Verdict == VerdictAccept
+		}
+		return r.Verified
+	}
+
+	// ---- 轮换复验计划（1.0.12）----
+	// 冷启动：整池探一遍。此后每轮只做三件事：
+	//   ① 首选 IP 当场复验一次（保证"首选可用率"账本每轮都是真验过的）；
+	//   ② 其余已坐实结论里最老的几条轮换复验（预算内），新鲜的直接沿用；
+	//   ③ 少量探索没坐实过的新候选（池子健康时隔轮才探 1 个）。
+	now := time.Now()
+	prev := a.confirmedList(host)
+	confirmTTL := ProfileConfirmTTL()
+	var probeIPs []net.IP
+	probed := map[string]bool{}
+	rateEligible := map[string]bool{}
+	var carried []*Result
+
+	addProbe := func(ip net.IP, rate bool) {
+		if ip == nil {
+			return
+		}
+		v4 := ip.To4()
+		if v4 == nil {
+			return
+		}
+		k := v4.String()
+		if a.isBlacklisted(host, k) {
+			return
+		}
+		if probed[k] {
+			if rate {
+				rateEligible[k] = true
+			}
+			return
+		}
+		if len(probeIPs) >= ProfileMaxCandidates() {
+			return
+		}
+		probed[k] = true
+		probeIPs = append(probeIPs, v4)
+		if rate {
+			rateEligible[k] = true
+		}
+	}
+
+	if len(prev) == 0 {
+		for _, ip := range usable {
+			addProbe(ip, true)
+		}
+	} else {
+		// ① 首选
+		if p0 := prev[0]; p0 != nil && p0.IP != nil {
+			needRate := p0.RateKbps == 0 || p0.RateAt.IsZero() || now.Sub(p0.RateAt) > ProfileRateTTL()
+			addProbe(p0.IP, needRate)
+		}
+		// ② 其余已坐实：按 VerifiedAt 最老的先排
+		others := make([]*Result, 0, len(prev))
+		for _, r := range prev {
+			if r == nil || r.IP == nil || (prev[0] != nil && r == prev[0]) {
+				continue
+			}
+			others = append(others, r)
+		}
+		sort.SliceStable(others, func(i, j int) bool { return others[i].VerifiedAt.Before(others[j].VerifiedAt) })
+		reverifyBudget := ProfileReverifyPerRound() - len(probeIPs)
+		if reverifyBudget < 0 {
+			reverifyBudget = 0
+		}
+		reverified, freshCount := 0, 0
+		for _, r := range others {
+			if a.isBlacklisted(host, r.IP.String()) {
+				continue
+			}
+			age := now.Sub(r.VerifiedAt)
+			expired := age > confirmTTL
+			oldEnough := age > confirmTTL/2
+			if expired || (oldEnough && reverified < reverifyBudget) {
+				before := len(probeIPs)
+				addProbe(r.IP, false) // 复验不重新测速：RateKbps 沿用，够用
+				if len(probeIPs) > before {
+					reverified++
+				}
+				continue
+			}
+			carried = append(carried, r)
+			freshCount++
+		}
+		// ③ 探索新候选
+		seq := a.nextRound(host)
+		budget := ProfileDiscoverPerRound()
+		if freshCount+reverified >= ProfileDiscoverHealthy {
+			budget = 1
+			if seq%2 == 1 {
+				budget = 0 // 池子健康：隔轮探索
+			}
+		}
+		explored := 0
+		for _, ip := range usable {
+			if explored >= budget || len(probeIPs) >= ProfileMaxCandidates() {
+				break
+			}
+			k := ip.String()
+			if probed[k] || a.isBlacklisted(host, k) {
+				continue
+			}
+			inPrev := false
+			for _, r := range prev {
+				if r != nil && r.IP != nil && r.IP.Equal(ip) {
+					inPrev = true
+					break
+				}
+			}
+			if inPrev {
+				continue
+			}
+			addProbe(ip, true)
+			explored++
+		}
+	}
+
+	results := a.probeAllRated(ctx, host, probeIPs, fam, rateEligible)
+	results = append(results, carried...)
+
+	// 本轮一条可信结论都没有（首选挂了 / 轮换全灭 / 冷启动全灭）→ 立即整池补探，
+	// 与原行为一致，失败路径上的流量该花就花。
+	if !anyTrusted(results, trustedFn) {
+		var rest []net.IP
+		re := map[string]bool{}
+		for _, ip := range usable {
+			k := ip.String()
+			if probed[k] || a.isBlacklisted(host, k) {
+				continue
+			}
+			probed[k] = true
+			rest = append(rest, ip)
+			re[k] = true
+		}
+		if len(rest) > 0 {
+			results = append(results, a.probeAllRated(ctx, host, rest, fam, re)...)
+		}
+	}
 
 	// 跨族借用：本族候选为空、或一个都没坐实时，从别的族的地址池借几个按本族规则探。
 	// Fastly / Cloudflare 边缘是 anycast + SNI 路由，同一边缘 IP 常同时服务多个族；
-	// 只走失败路径、只借 4 个、每条只做 2KB 指纹，成功域名一分钱不多花。
+	// 只走失败路径、只借 4 个、每条只做 1KB 指纹，成功域名一分钱不多花。
 	borrowed := 0
-	// 只对本族"有内容指纹、能坐实"的族按未坐实触发；
-	// RAW / ASSETS / PAGES 只验 TLS + 证书 SAN，永远不会有 verified，对它们借用等于白花流量。
-	canConfirm := len(Rules[fam].Needles) > 0
 	if len(usable) == 0 || (canConfirm && !anyVerified(results)) {
 		var extra []net.IP
 		for _, ip := range a.borrowIPs(fam) {
@@ -294,22 +451,27 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 		}
 		if len(extra) > 0 {
 			borrowed = len(extra)
-			results = append(results, a.probeAll(ctx, host, extra, fam)...)
+			results = append(results, a.probeAllRated(ctx, host, extra, fam, nil)...)
 		}
 	}
 
-	// 握手快 ≠ 下载快：跨洲低 RTT 的边缘可能是拥挤的小水管，反过来也成立。
-	// 所以对握手最快的几个候选再跑一轮定量下载，用实测吞吐重排。
-	// 这一轮用独立预算（2.5s），不跟着 DNS 应答预算一起被取消：
-	// 900ms 连握手都紧张，再加 4 个 32KB 下载必然超时。超预算时 DNS 先按握手顺序应答，
-	// 60 秒预热循环会在后台把顺序修正过来。
-	rctx, rcancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	a.measureRate(rctx, host, results, fam)
-	rcancel()
+	// 测速平滑：同一 IP 的新测速结果与上一轮加权（2 新 1 旧），单次抖动不该让排名乱跳。
+	priorByIP := map[string]*Result{}
+	for _, r := range prev {
+		if r != nil && r.IP != nil {
+			priorByIP[r.IP.String()] = r
+		}
+	}
+	for _, r := range results {
+		if r == nil || r.IP == nil || r.RateAt.IsZero() {
+			continue // 沿用（carried）的结果没有新测速，不动
+		}
+		if p := priorByIP[r.IP.String()]; p != nil && p.RateKbps > 0 {
+			r.RateKbps = (p.RateKbps + 2*r.RateKbps) / 3
+		}
+	}
 
 	// 排序优先级：内容坐实 > 实测吞吐 > 握手时延。
-	// 之前"只按握手排"的结论在这里被推翻是有条件的：那时手里没有吞吐数据，
-	// 现在有——真能下载且真快的，就该排第一。
 	sort.Slice(results, func(i, j int) bool {
 		ia, ib := results[i], results[j]
 		if ia.Verified != ib.Verified {
@@ -320,6 +482,26 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 		}
 		return ia.ScoreMs < ib.ScoreMs
 	})
+
+	// 首选迟滞：上一轮首选这轮仍坐实、且吞吐没跌到最佳的 60% 以下，就继续让它排第一。
+	// 避免"首选每轮换人"——每换一次都要多测一次速，连通率账本也会变成噪声。
+	if len(prev) > 0 && prev[0] != nil && prev[0].IP != nil {
+		bestRate := 0
+		for _, r := range results {
+			if trustedFn(r) && r.RateKbps > bestRate {
+				bestRate = r.RateKbps
+			}
+		}
+		pk := prev[0].IP.String()
+		for i := 1; i < len(results); i++ {
+			r := results[i]
+			if r.IP.String() == pk && trustedFn(r) && (bestRate == 0 || r.RateKbps*10 >= bestRate*6) {
+				copy(results[1:i+1], results[0:i])
+				results[0] = r
+				break
+			}
+		}
+	}
 
 	chosen := make([]net.IP, 0, len(results))
 	for _, r := range results {
@@ -359,8 +541,26 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 	}
 
 	if len(chosen) > 0 {
-		a.store(host, chosen, ttl)
+		a.store(host, chosen, ttl, anyTrusted(results, trustedFn))
 		a.clearNegative(host)
+		// 刷新颖换账本：只留可信结果，按本轮最终顺序
+		if anyTrusted(results, trustedFn) {
+			byIP := map[string]*Result{}
+			for _, r := range results {
+				if trustedFn(r) {
+					byIP[r.IP.String()] = r
+				}
+			}
+			next := make([]*Result, 0, len(chosen))
+			for _, ip := range chosen {
+				if r, ok := byIP[ip.String()]; ok {
+					next = append(next, r)
+				}
+			}
+			a.setConfirmed(host, next)
+		} else {
+			a.setConfirmed(host, nil)
+		}
 		// 连通率账本：这一轮给出的首选 IP 有没有被坐实（无内容指纹的族=TLS+SAN 通过）
 		first := chosen[0]
 		var r0 *Result
@@ -397,7 +597,7 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 		if canConfirm {
 			confirmText = fmt.Sprintf("内容确认 %d", confirmed)
 		}
-		a.log.Infof("%s → %s  [%d/%d 可用，%s，%s%s]", host, joinIPs(chosen, 3), len(results), len(usable), confirmText, rateText, borrowText)
+		a.log.Infof("%s → %s  [%d 可用，本轮测 %d，%s，%s%s]", host, joinIPs(chosen, 3), len(results), len(probeIPs), confirmText, rateText, borrowText)
 	} else {
 		// 记负缓存：10 秒内同类查询直接走上游转发，不再重探这一轮。
 		a.setNegative(host)
@@ -407,59 +607,25 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 	return chosen
 }
 
-// measureRate 对握手最快的几个候选做一次定量下载测速，把实测吞吐写回结果。
-// 测速失败（nil）不淘汰该 IP——它握手是通的，只是这一轮没测出速率。
-func (a *Accelerator) measureRate(ctx context.Context, host string, results []*Result, fam Family) {
-	if len(results) < 2 {
-		return // 只有一个候选时排序没有意义，省掉这一轮流量
-	}
-
-	top := make([]*Result, len(results))
-	copy(top, results)
-	sort.Slice(top, func(i, j int) bool { return top[i].ScoreMs < top[j].ScoreMs })
-	if len(top) > ProfileRateCandidates() {
-		top = top[:ProfileRateCandidates()]
-	}
-
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	for _, old := range top {
-		old := old
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case a.probeSem <- struct{}{}:
-				defer func() { <-a.probeSem }()
-			case <-ctx.Done():
-				return
-			}
-			again := a.prober.ProbeRate(ctx, host, old.IP, fam, rateBytesFor(old))
-			if again == nil {
-				return
-			}
-			// 别把已经坐实的降级成没坐实（测速轮可能读得快、没读够而没拿到指纹）
-			if !again.Verified && old.Verified {
-				return
-			}
-			mu.Lock()
-			for i, r := range results {
-				if r == old {
-					results[i] = again
-					break
-				}
-			}
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
+// probeAll 是 probeAllRated 的无测速包装（IPv6 通道等只做校验的调用方沿用这个签名）。
+func (a *Accelerator) probeAll(ctx context.Context, host string, ips []net.IP, fam Family) []*Result {
+	return a.probeAllRated(ctx, host, ips, fam, nil)
 }
 
-func (a *Accelerator) probeAll(ctx context.Context, host string, ips []net.IP, fam Family) []*Result {
+func (a *Accelerator) probeAllRated(ctx context.Context, host string, ips []net.IP, fam Family, rateEligible map[string]bool) []*Result {
+	if len(ips) == 0 {
+		return nil
+	}
+	type dialed struct {
+		ip   net.IP
+		conn net.Conn
+		ms   int64
+	}
 	var wg sync.WaitGroup
-	out := make([]*Result, 0, len(ips))
 	var mu sync.Mutex
+	dials := make([]dialed, 0, len(ips))
 
+	// 第一段：只做 TCP 建连（零应用层字节）
 	for _, ip := range ips {
 		ip := ip
 		wg.Add(1)
@@ -471,9 +637,56 @@ func (a *Accelerator) probeAll(ctx context.Context, host string, ips []net.IP, f
 			case <-ctx.Done():
 				return
 			}
-			r := a.prober.Probe(ctx, host, ip, fam)
-			if r == nil {
+			conn, ms, err := dialIP(ctx, ip)
+			if err != nil {
 				a.blacklistIP(host, ip.String())
+				return
+			}
+			mu.Lock()
+			dials = append(dials, dialed{ip, conn, ms})
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	// 按建连耗时挑出值得定量测速的几个；它们与校验共用同一条 TCP 连接，
+	// 不再像旧版那样重开一次 TCP+TLS（省掉一整个握手）。
+	rateSet := map[string]bool{}
+	if rateEligible != nil && len(dials) >= 2 {
+		sorted := make([]dialed, len(dials))
+		copy(sorted, dials)
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i].ms < sorted[j].ms })
+		for _, d := range sorted {
+			if len(rateSet) >= ProfileRateCandidates() {
+				break
+			}
+			if rateEligible[d.ip.String()] {
+				rateSet[d.ip.String()] = true
+			}
+		}
+	}
+
+	// 第二段：在已建好的连接上 TLS + HTTP 校验（测速对象顺带多读点到 rateBytes）
+	out := make([]*Result, 0, len(dials))
+	for _, d := range dials {
+		d := d
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case a.probeSem <- struct{}{}:
+				defer func() { <-a.probeSem }()
+			case <-ctx.Done():
+				d.conn.Close()
+				return
+			}
+			rateBytes := 0
+			if rateSet[d.ip.String()] {
+				rateBytes = ProfileRateProbeBytes()
+			}
+			r := a.prober.ProbeConn(ctx, host, d.ip, fam, d.conn, d.ms, rateBytes)
+			if r == nil {
+				a.blacklistIP(host, d.ip.String())
 				return
 			}
 			mu.Lock()
@@ -482,6 +695,9 @@ func (a *Accelerator) probeAll(ctx context.Context, host string, ips []net.IP, f
 		}()
 	}
 	wg.Wait()
+	for _, r := range out {
+		a.noteLatency(r.ScoreMs)
+	}
 	return out
 }
 
@@ -514,6 +730,15 @@ func (a *Accelerator) OnNetworkChanged() {
 	a.negatives = make(map[string]time.Time, 32)
 	a.staleHosts = map[string]struct{}{}
 	a.cacheMu.Unlock()
+
+	a.confMu.Lock()
+	a.confirmed = make(map[string][]*Result, 16)
+	a.roundSeq = make(map[string]int, 16)
+	a.confMu.Unlock()
+	a.latMu.Lock()
+	a.latEWMA = 0
+	a.latMu.Unlock()
+	a.clearPoolCacheFile()
 
 	a.log.Infof("网络变更，清空 %d 个域名缓存与假边缘拉黑表", n)
 }
@@ -611,54 +836,49 @@ func (a *Accelerator) clearNegative(host string) {
 	a.cacheMu.Unlock()
 }
 
-// rateBytesFor 按探测阶段（2KB 指纹）实测速率分档决定测速读多少字节。
-// 慢链路上读 32KB 要好几秒、大概率超时，测出来的是"超时"不是"慢"，等于白花 32KB；
-// 这类链路 8KB 足够排先后。净省：慢网省 3/4，中速省一半。
-func rateBytesFor(r *Result) int {
-	switch {
-	case r.RateKbps <= 0:
-		return 16 * 1024
-	case r.RateKbps < 150:
-		return 8 * 1024
-	case r.RateKbps < 800:
-		return 16 * 1024
-	default:
-		return ProfileRateProbeBytes()
-	}
-}
-
-// reorderDiverse 按 /24 把前两条错开；后面顺序原样保留。零流量。
+// reorderDiverse 按 /24 分组轮转：先每组各取一条，再回头取第二、第三条。
+// 客户端会按顺序/并行重试，前几条落在不同 /24 才真正分散"同一段地址一起挂"的风险。
+// 零流量：只重排已有结果。
 func reorderDiverse(ips []net.IP) []net.IP {
 	if len(ips) < 2 {
 		return ips
 	}
-	out := make([]net.IP, 0, len(ips))
-	out = append(out, ips[0])
-	first24 := subnet24(ips[0])
-	var second net.IP
+	idx := map[string]int{}
+	var groups [][]net.IP
 	for _, ip := range ips {
-		if subnet24(ip) != first24 {
-			second = ip
-			break
+		k := subnet24(ip)
+		if i, ok := idx[k]; ok {
+			groups[i] = append(groups[i], ip)
+		} else {
+			idx[k] = len(groups)
+			groups = append(groups, []net.IP{ip})
 		}
 	}
-	if second != nil {
-		out = append(out, second)
-	}
-	for _, ip := range ips {
-		dup := false
-		for _, o := range out {
-			if o.Equal(ip) {
-				dup = true
-				break
+	out := make([]net.IP, 0, len(ips))
+	for {
+		added := false
+		for _, g := range groups {
+			if len(g) > 0 {
+				out = append(out, g[0])
+				g = g[1:]
+				added = true
 			}
 		}
-		if !dup {
-			out = append(out, ip)
+		if !added {
+			break
+		}
+		// 把每组剩余的部分写回（切片头更新）
+		for i := range groups {
+			if len(groups[i]) > 0 {
+				groups[i] = groups[i][1:]
+			}
 		}
 	}
 	return out
 }
+
+// DiversifyAnswers 供自检/测试调用：对外的 /24 轮转重排入口。
+func DiversifyAnswers(ips []net.IP) []net.IP { return reorderDiverse(ips) }
 
 func subnet24(ip net.IP) string {
 	v4 := ip.To4()
@@ -666,6 +886,72 @@ func subnet24(ip net.IP) string {
 		return ip.String()
 	}
 	return fmt.Sprintf("%d.%d.%d", v4[0], v4[1], v4[2])
+}
+
+// anyTrusted 有没有任何一条"可信结论"（有指纹族=内容坐实；无指纹族=TLS+SAN 通过）。
+func anyTrusted(results []*Result, fn func(*Result) bool) bool {
+	for _, r := range results {
+		if fn(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmedList 取某域名的已坐实账本副本（按上轮排名顺序）。
+func (a *Accelerator) confirmedList(host string) []*Result {
+	a.confMu.Lock()
+	defer a.confMu.Unlock()
+	src := a.confirmed[host]
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]*Result, len(src))
+	copy(out, src)
+	return out
+}
+
+func (a *Accelerator) setConfirmed(host string, rs []*Result) {
+	a.confMu.Lock()
+	if len(rs) == 0 {
+		delete(a.confirmed, host)
+	} else {
+		a.confirmed[host] = rs
+	}
+	a.confMu.Unlock()
+}
+
+func (a *Accelerator) nextRound(host string) int {
+	a.confMu.Lock()
+	defer a.confMu.Unlock()
+	n := a.roundSeq[host]
+	a.roundSeq[host] = n + 1
+	return n
+}
+
+// noteLatency 记录一次成功探测的握手时延（EWMA），供自适应预算使用。
+func (a *Accelerator) noteLatency(ms int64) {
+	if ms <= 0 || ms > 3000 {
+		return
+	}
+	a.latMu.Lock()
+	if a.latEWMA == 0 {
+		a.latEWMA = float64(ms)
+	} else {
+		a.latEWMA = 0.7*a.latEWMA + 0.3*float64(ms)
+	}
+	a.latMu.Unlock()
+}
+
+// BudgetFor 按实测握手时延放宽 DNS 应答预算：弱网不再把真可用的 IP 误判成不可用。
+func (a *Accelerator) BudgetFor(base time.Duration) time.Duration {
+	a.latMu.Lock()
+	e := a.latEWMA
+	a.latMu.Unlock()
+	if e <= 0 {
+		return base
+	}
+	return ProfileAdaptiveBudget(base, time.Duration(e)*time.Millisecond)
 }
 
 // anyVerified 有没有任何一个候选被内容指纹坐实。
@@ -710,10 +996,13 @@ func (a *Accelerator) stale(host string) []net.IP {
 	return nil
 }
 
-func (a *Accelerator) store(host string, ips []net.IP, ttl time.Duration) {
+func (a *Accelerator) store(host string, ips []net.IP, ttl time.Duration, verified bool) {
 	a.cacheMu.Lock()
-	a.cache[host] = &entry{ips: ips, at: time.Now(), ttl: ttl}
+	a.cache[host] = &entry{ips: ips, at: time.Now(), ttl: ttl, verified: verified}
 	a.cacheMu.Unlock()
+	if verified {
+		a.savePoolCache()
+	}
 }
 
 func (a *Accelerator) dropCache(host string) {
