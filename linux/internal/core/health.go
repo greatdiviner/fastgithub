@@ -27,6 +27,8 @@ type HealthMeter struct {
 	rounds int64
 	served int64
 	prefOk int64
+	// streak 是连续"首选坐实"的轮次，任何一次失败清零。只为决定预热节奏要不要放宽。
+	streak int64
 
 	path       string
 	lastSaved  int64
@@ -74,6 +76,11 @@ const (
 func (h *HealthMeter) RecordRound(served, preferredOk bool) {
 	h.mu.Lock()
 	h.rounds++
+	if served && preferredOk {
+		h.streak++
+	} else {
+		h.streak = 0
+	}
 	if served {
 		h.served++
 		if preferredOk {
@@ -89,6 +96,13 @@ func (h *HealthMeter) RecordRound(served, preferredOk bool) {
 	if due {
 		h.persist()
 	}
+}
+
+// Streak 返回连续"首选坐实"的轮次。[WarmInterval] 用它决定是否放宽活跃期节奏。
+func (h *HealthMeter) Streak() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return int(h.streak)
 }
 
 func (h *HealthMeter) Rounds() int64 {

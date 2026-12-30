@@ -61,6 +61,9 @@ func (d *NetKindDetector) Refresh(force bool) {
 			where = "计费"
 		}
 		ProfileLog(fmt.Sprintf("网络变为%s（%s），探测切到%s档", where, label, ProfileLabel(profile)))
+	} else if ForceLean() && profile == ProfileStandard {
+		// 用户钉了"强制省流量"：判成不限量也不切回去，但要让他知道为什么没切
+		ProfileLog(fmt.Sprintf("网络变为不限量（%s），但已强制省流量档，保持省流量档", label))
 	}
 }
 

@@ -24,7 +24,7 @@ const (
 func WarmInterval(idle time.Duration) time.Duration {
 	switch {
 	case idle < activeWindow:
-		return ActiveInterval()
+		return ActiveIntervalNow()
 	case idle < 15*time.Minute:
 		return shortIdleInterval
 	case idle < time.Hour:
@@ -38,25 +38,32 @@ func WarmInterval(idle time.Duration) time.Duration {
 func WarmIntervalText(d time.Duration) string {
 	switch {
 	case d < time.Minute:
-		return "60 秒"
-	case d == ActiveInterval():
+		return fmt.Sprintf("%d 秒", int(d.Seconds()))
+	case d < time.Hour:
+		// 放宽后的 120 秒 / 600 秒也要说得出来，所以按量级通用描述，不逐个枚举常量
 		return fmt.Sprintf("%d 分钟", int(d.Minutes()))
-	case d == shortIdleInterval:
-		return "5 分钟"
-	case d == longIdleInterval:
-		return "30 分钟"
 	default:
-		return "2 小时"
+		return fmt.Sprintf("%d 小时", int(d.Hours()))
 	}
 }
 
 // ActiveWindow 是"视为正在使用"的窗口。
 func ActiveWindow() time.Duration { return activeWindow }
 
-// ActiveInterval 是活跃期的预热间隔（标准档 60 秒，省流量档 5 分钟）。
+// ActiveInterval 是活跃期的基准预热间隔（标准档 60 秒，省流量档 5 分钟）。
 func ActiveInterval() time.Duration {
 	if IsLean() {
 		return 5 * time.Minute
 	}
 	return 60 * time.Second
+}
+
+// ActiveIntervalNow 是活跃期实际用的间隔：连续多轮"首选坐实"之后放宽一倍
+// （60→120 秒 / 300→600 秒），任何一次失败立刻回到原节奏。
+// 链路稳定时少探一半，出问题时灵敏度不受影响。
+func ActiveIntervalNow() time.Duration {
+	if Health.Streak() >= HealthyRoundsBeforeSlowdown {
+		return ActiveInterval() * 2
+	}
+	return ActiveInterval()
 }
