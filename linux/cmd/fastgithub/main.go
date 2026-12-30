@@ -12,7 +12,7 @@ import (
 	"github.com/greatdiviner/fastgithub/linux/internal/system"
 )
 
-const version = "1.0.17"
+const version = "1.0.18"
 
 const usage = `FastGithub for Linux %s —— 只接管 DNS 的 GitHub 加速器
 
@@ -33,6 +33,7 @@ run 的选项：
   --log-file <path>       日志文件（默认 /var/log/fastgithub.log）
   --web <addr>            本地面板地址（默认 127.0.0.1:8787；传空串关闭）
   --resolv-conf <path>    自定义 resolv.conf 路径（测试/容器用）
+  --force-lean            WiFi/有线也走省流量档（移动网络始终省流，不受此开关影响）
   --verbose               打印选路细节
 `
 

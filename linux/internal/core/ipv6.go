@@ -295,7 +295,7 @@ func (a *Accelerator) computeV6(ctx context.Context, host string, fam Family) []
 	}
 	if len(alive) == 0 {
 		// 有候选但一条都连不上 → 这就是"网络没有 v6 出口"的特征，计入熔断。
-		a.log.Infof("IPv6 全部不可达 %s（候选 %d 条），本轮按无 v6 处理", host, len(usable))
+		a.log.Infof("IPv6 全部不可达 %s（候选 %d 条），本轮按无 v6 处理 mode=%s", host, len(usable), ProfileKey())
 		s.noteMiss()
 		a.storeV6(host, nil, ttlRetry)
 		return nil
@@ -316,7 +316,7 @@ func (a *Accelerator) computeV6(ctx context.Context, host string, fam Family) []
 		}
 	}
 	a.storeV6(host, ips, ProfileTTL())
-	a.log.Infof("AAAA %s → %d 条可用（%d 候选，%d 条坐实内容）", host, len(ips), len(usable), countVerified(alive))
+	a.log.Infof("AAAA %s → %d 条可用（%d 候选，%d 条坐实内容） mode=%s", host, len(ips), len(usable), countVerified(alive), ProfileKey())
 	return ips
 }
 

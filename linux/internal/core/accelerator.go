@@ -600,7 +600,7 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 
 	// 跨族借用：本族候选为空、或一个都没坐实时，从别的族的地址池借几个按本族规则探。
 	// Fastly / Cloudflare 边缘是 anycast + SNI 路由，同一边缘 IP 常同时服务多个族；
-	// 只走失败路径、只借 4 个、每条只做 1KB 指纹，成功域名一分钱不多花。
+	// 只走失败路径、按档位上限借用（标准 3 / 省流量 2）、每条只做 1KB 指纹，成功域名一分钱不多花。
 	borrowed := 0
 	if !throttledNow && (len(usable) == 0 || (canConfirm && !anyVerified(results))) {
 		var extra []net.IP
@@ -691,12 +691,15 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 			fallback = append(fallback, ip.To4())
 		}
 		if throttledNow && len(prev) > 0 {
-			// 被限流：上一轮已坐实的答案比"刚解析出来的原始答案"可信得多。
+			// 被限流：上一轮已坐实的答案 > 本轮探测结果 > 解析器原始答案。
 			// 上游解析器在污染网络里给的地址本就是错的，把它排前面正是"WiFi 打不开 GitHub"的直接原因。
 			for _, r := range prev {
 				if r != nil && r.IP != nil {
 					addF(r.IP)
 				}
+			}
+			for _, ip := range chosen {
+				addF(ip)
 			}
 		}
 		for _, lst := range [][]net.IP{fromSys, fromPub, fromDoh} {
@@ -704,8 +707,10 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 				addF(ip)
 			}
 		}
-		for _, ip := range chosen {
-			addF(ip)
+		if !(throttledNow && len(prev) > 0) {
+			for _, ip := range chosen {
+				addF(ip)
+			}
 		}
 		chosen = fallback
 	}

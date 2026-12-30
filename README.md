@@ -1,141 +1,200 @@
-# GitHub 加速（Android / Windows / Linux）
+# GitHub 加速（Android / Windows / Linux / macOS）
 
-参考 [FastGithub](https://github.com/dotnetcore/FastGithub) 的选路思路，为 **Android**、**Windows**、**Linux** 三端分别实现的 GitHub 访问加速工具。
+参考 [FastGithub](https://github.com/dotnetcore/FastGithub) 的选路思路做的 GitHub 访问加速器，四个平台各一份实现：**只接管 DNS，不改 TLS**。
 
-**一句话原理**：GitHub 的证书校验绑定的是**域名**而不是 IP。所以只要把这个域名解析到一个"实测能完成 TLS 握手、且下载最快"的 IP 上，浏览器 / git 客户端自然就连通了。
+把 GitHub 相关域名解析到"当前网络里真能完成 TLS 握手、内容对得上、下载又最快"的 IP 上——浏览器、`git clone`、`raw.githubusercontent.com` 下载就能从"打不开 / 很慢"变成正常可用。
 
-因此三端都**只接管 DNS**：
+- **不做 TLS 中间人**，不装根证书；
+- **不装驱动**（Windows 不用 WinDivert，Android 不用 root）；
+- **不代理流量**，非 GitHub 域名一个字节都不碰；
+- 四端同一套算法、同一份参数表，移动端和桌面端行为一致。
 
-- 不做 TLS 中间人，不装根证书；
-- 不装驱动（Windows 不用 WinDivert，Android 不用 root）；
-- 不代理流量，非 GitHub 域名原样转发给原来的 DNS。
+| Android | Windows | Linux | macOS |
+| --- | --- | --- | --- |
+| `1.0.25` | `1.0.18` | `1.0.18` | `1.0.19` |
+| [android/README.md](android/README.md) | [windows/README.md](windows/README.md) | [linux/README.md](linux/README.md) | [macos/README.md](macos/README.md) |
 
 ---
 
-## 目录
+## 1. 四端一览
+
+| | Android | Windows | Linux | macOS |
+| --- | --- | --- | --- | --- |
+| 接管手段 | `VpnService` 建 TUN，只把 `10.111.111.1/32` 这一条 DNS 路由进去 | 把活动网卡 DNS 改成 `127.0.0.1`，本程序监听 53 | 把 `/etc/resolv.conf` 指向 `127.0.0.1:53` | 写 `/etc/resolver/<域名>`（按域名接管） |
+| 影响面 | 仅 GitHub 域名 | 全机 DNS | 全机 DNS | **仅 GitHub 域名** |
+| 权限 | 普通应用 + 一次 VPN 授权 | 管理员（UAC） | root（`sudo`） | root（`sudo`） |
+| 常驻形态 | 前台服务 | 单实例 WinForms 窗口 | systemd 服务 | launchd LaunchDaemon |
+| 界面 | 主界面开关 + 日志 | WinForms 窗口 + 日志框 | 本地网页面板 `127.0.0.1:8787` | 本地网页面板 `127.0.0.1:8787` |
+| 崩溃后的最坏影响 | GitHub 打不开 | 全机上不了网 | 全机上不了网 | GitHub 打不开（其它域名正常） |
+| 产物 | `app-debug.apk` | `publish/FastGithubWin.exe` | `dist/fastgithub-linux-{amd64,arm64}` | `dist/fastgithub-macos-{arm64,amd64}` |
+
+**为什么 macOS 不改 `/etc/resolv.conf`**：macOS 上 `configd` 会覆盖那个文件；真正生效的是 `/etc/resolver/`，而且它恰好是**按域名**的，影响面从天级降到"只影响 GitHub 这几个域名"。
+
+## 2. 快速开始
+
+**Android**（Android Studio Hedgehog+ / JDK 17，或本机有 Android SDK 34）
+
+```bash
+cd android
+# 用 Android Studio 直接 Build APK；命令行先补一次 wrapper（仓库不带 gradle-wrapper.jar）：
+gradle wrapper --gradle-version 8.2
+./gradlew :app:assembleDebug        # 产物：app/build/outputs/apk/debug/app-debug.apk
+```
+
+打开应用 → 打开「启用加速」→ 允许一次 VPN 授权即可。
+
+**Windows**（.NET 8 SDK；在 Linux / macOS 上也能交叉编译）
+
+```bash
+cd windows
+./build.sh                          # 产物：publish/FastGithubWin.exe
+```
+
+双击 exe → UAC 点「是」→ 点「启用加速」。
+
+**Linux / macOS**（Go 1.23+）
+
+```bash
+cd linux  && ./build.sh             # 产物：dist/fastgithub-linux-{amd64,arm64}
+cd macos  && ./build.sh             # 产物：dist/fastgithub-macos-{arm64,amd64}
+
+sudo install -m 755 dist/fastgithub-linux-amd64 /usr/local/bin/fastgithub
+sudo fastgithub run --verbose       # 前台试跑，Ctrl+C 自动还原
+sudo fastgithub install             # 装成 systemd / launchd 服务（开机自启、崩溃重启）
+sudo fastgithub status
+fastgithub selftest                 # 离线自检，不联网、不改系统配置
+```
+
+其它名字、端口和选项（`--no-resolv --listen 127.0.0.1:5353`、`--force-lean`、`--web=""` 等）见各端 README。
+
+## 3. 它是怎么工作的
 
 ```
-android/   Android 版（Kotlin + VpnService，只把 DNS 流量引入 TUN）
-windows/   Windows 版（C# / .NET 8 + WinForms，只改网卡 DNS 指向 127.0.0.1）
-linux/     Linux 版（Go，单文件静态二进制，改 /etc/resolv.conf）
+客户端查 GitHub 域名
+        │
+        ▼
+本机 DNS（只回答 GitHub 族域名，其余原样转发真实上游）
+        │
+        ├─ 三路并发取候选：DoH（阿里 / 腾讯 / 360）∥ 系统解析器 ∥ 明文公共 53
+        │   每源配额 8 条，再并上内置种子池与新拉到的 api.github.com/meta 网段
+        │
+        ├─ 并发探测（最多 12 条同时）：TCP → TLS(SNI=域名，验链 + 核 SAN)
+        │   → 族级 HTTP 状态行 → 真读前 1KB 核对内容指纹
+        │
+        ├─ 定量测速：只对握手最快的几个再读一段正文
+        │   标准档 3 个 × 24KB；省流量档 2 个 × 16KB（与校验共用同一条连接）
+        │
+        └─ 排序取优：内容坐实 > 实测吞吐 > 握手时延
+            应答 A 记录最多 6 条（按 /24 轮转错开）；AAAA 最多 2 条（只给坐实过的）
 ```
 
-各端的使用方法、实现细节、已知限制见各自目录下的 `README.md` 与 `DESIGN.md`：
+- **域名族**：`WEB`（github.com 等）、`API`、`CODELOAD`、`UPLOADS`、`RAW`（`*.githubusercontent.com`）、`ASSETS`（`*.githubassets.com`）、`PAGES`（`*.github.io`）。候选池、缓存、拉黑表都按族隔离，避免"假边缘"跨族串用。
+- **为什么排序看吞吐而不是握手时延**：同一时刻 5 个边缘的握手可能全在 37–38ms，而实测吞吐能差上百倍；只看握手等于随机选。
+- **为什么候选要三路取并集**：国内 DoH 对 `raw.githubusercontent.com`、`objects.githubusercontent.com` 这类域名经常返回空或被污染；三路并发（预算 900ms，按时延 EWMA 最多放宽到 2.5s）才不会漏地址。
+- **假边缘过滤**：除了验证书链与 SAN，还按族做 HTTP 校验（首页 / `api/rate_limit` / `codeload` 的 zip 路径 / uploads），并核对响应体指纹；RAW / ASSETS / PAGES 只验 TLS+SAN。
+- **IPv6 / Happy Eyeballs**：只有客户端来问 AAAA 才按需探 v6（每源 3 条、上限 6 条，同一套四段校验），最多回 2 条坐实地址，坐不实就回 NODATA 让客户端退回 IPv4；v6 不进预热循环，连续两轮全灭全局熔断 30 分钟，换网立即解除。
+- **其它查询**（PTR / MX / TXT 等）原样转发上游。
 
-- [android/README.md](android/README.md) · [android/DESIGN.md](android/DESIGN.md)
-- [windows/README.md](windows/README.md) · [windows/DESIGN.md](windows/DESIGN.md)
-- [linux/README.md](linux/README.md) · [linux/DESIGN.md](linux/DESIGN.md)
+## 4. 省流量：两档参数表
 
-当前版本：Android `1.0.18` · Windows `1.0.12` · Linux `1.0.10`。
+移动网络（蜂窝 / 计费热点）**始终**走省流量档；WiFi / 有线下可手动选择"省流量模式"（Android 主界面开关、Windows 右上角「WiFi 省流」按钮、Linux / macOS 启动参数 `--force-lean`）。
 
-## 三端的共同点
+| 参数 | 标准档（WiFi / 有线） | 省流量档（移动网络 / 手动开启） |
+| --- | --- | --- |
+| 每轮候选上限 | 16 | 12 |
+| 定量测速 | 3 个 × 24KB | 2 个 × 16KB |
+| 跨族借用上限（仅失败路径） | 3 | 2 |
+| IP 缓存 TTL | 120 秒 | 180 秒 |
+| 负缓存（探测全灭） | 10 秒 | 30 秒 |
+| 复验结论可信期 | 5 分钟（只验 TLS 的族 10 分钟） | 8 分钟（16 分钟） |
+| 每轮复验（含首选） | 4 条 | 3 条 |
+| 每轮探索新候选 | 1 个（池子健康时隔轮） | 1 个（隔轮） |
+| 冷启动第一批 | 6 个 | 4 个 |
+| 测速结论有效期 | 10 分钟 | 15 分钟 |
+| 预热的域名 | 6 个 | 3 个核心域名（github.com / api.github.com / raw.githubusercontent.com） |
+| 活跃期预热间隔 | 90 秒（连续 3 轮健康后 180 秒） | 5 分钟（连续 3 轮健康后 10 分钟） |
 
-| 环节 | 行为 |
-| --- | --- |
-| 域名识别 | `github.com`、`api.github.com`、`codeload.github.com`、`uploads.github.com`、`*.githubusercontent.com`、`*.githubassets.com`、`*.github.io` |
-| 候选收集 | DoH 多源解析 + 内置种子 + `api.github.com/meta` 官方网段；Android 另把系统解析器与明文公共 DNS 一并取并集（见下） |
-| 探测 | 每个 IP 走 TCP → TLS 握手（SNI 用域名、证书链必须验通）→ 族级 HTTP 状态行 → **真读前 2KB 核对响应体指纹** |
-| 定量测速 | 只对握手最快的 4 个候选再读 32KB，用 `字节数 × 8 / 耗时` 算实测吞吐 |
-| 排序 | 内容坐实（Verified）优先 → 实测吞吐降序 → 握手时延升序，取前 2 个应答 |
-| 应答 | 只回 A 记录（最多 2 条，TTL 60s）；AAAA 查询回 NODATA，把客户端立刻逼到 IPv4 |
-| 其它域名 | 原样转发给底层网络的真实 DNS，保证全机解析不被打断 |
-| 失败拉黑 | 同一域名 + IP 组合拉黑 15 分钟；换网后清空 |
-| 缓存 | 成功 60s；探不到可用 IP 时 30s 后重试 |
+移动网络下 Android 的省流开关被禁用、Windows 的按钮显示「移动网络·始终省流」，不允许切回标准档。
 
-### 为什么排序看吞吐而不是握手时延
+## 5. 按需预热与限流退避
 
-同一时刻 5 个边缘节点的握手可能全在 37–38ms（完全无法区分），而 32KB 实测吞吐能差 145 倍（16480 对 113 kbps）。只看握手等于随机选。
-
-### 候选来自多源（Android 已实现，Windows / Linux 待移植）
-
-国内 DoH（阿里 / 腾讯 / 360）对 `raw.githubusercontent.com`、`objects.githubusercontent.com` 这类 Fastly 域名经常返回空或被污染成 NXDOMAIN。候选为 0 就回 NODATA，表现正是"关掉加速能上、开了反而上不了"。
-
-Android 现在三路**并发**收集、每源配额 8 条，合并后统一探测与测速：
-
-| 来源 | 机制 |
-| --- | --- |
-| DoH | 阿里 / 腾讯 / 360 三端点并发，加密抗污染 |
-| 系统解析器 | 底层网络的真实 DNS（就是"关掉加速时能用"的那一份） |
-| 明文公共解析器 | 直接 UDP 53 问 `223.5.5.5` / `119.29.29.29` / `180.76.76.76`（等价于 `dig @`） |
-
-## 按需预热：没人用 GitHub 就不重测
-
-一轮全量预热要对 6 个热点域名各跑一遍候选探测 + 定量测速，量级 0.6–1MB。常驻时每 60 秒一轮 = 约 40MB/小时、接近 1GB/天，而其中绝大部分发生在根本没有 GitHub 请求的时段。
-
-所以预热只看一个信号：**上层最近一次查加速域名是什么时候**（DNS 入口每次查询记一次，预热自己的查询不计）。
+预热只看一个信号：**上层最近一次真实查询 GitHub 域名是什么时候**（预热自己发的查询不算）。没人用就不探。
 
 | 距上次真实查询 | 预热间隔 |
 | --- | --- |
-| < 3 分钟（正在用） | 60 秒 |
+| < 3 分钟（正在用） | 活跃档：标准 90 秒 / 省流 5 分钟（连续 3 轮"首选坐实"后翻倍，任何一次失败立刻回落） |
 | 3–15 分钟 | 5 分钟 |
 | 15–60 分钟 | 30 分钟 |
 | > 60 分钟 | 2 小时 |
 
-空闲期间来了真实查询，1 秒内补一轮并恢复 60 秒节奏；换网只在 3 分钟内有真实请求时才立刻重测。
+- **轮换复验**：每轮只当场复验首选 IP、按"上次坐实时间"轮换几条、再探索 1 个新候选，不把整池全探一遍；本轮一条可信结论都没有时立即整池补探（失败路径不省流量）。
+- **抖动 ±15%**：节奏不再永远踩在同一秒，多设备共享出口时不至于叠成突发流量被 CDN 判成爬虫。
+- **被限流 ≠ IP 坏了**：探测收到 429 / 403 / 503，或 200 但挂风控页（`rate limit` / `Access denied` / CAPTCHA），判定为"对端在限流我们"——不拉黑这个 IP、不触发整池补探和跨族借用，改为全局退避：**5 → 10 → 20 → 30 分钟封顶**。退避窗口内只复验首选一条，不测速、不探索；预热间隔 ×3（封顶 2 小时）；一轮干净坐实后逐级解除；换网即清空压力闸与测速账本。
+- **回退顺序**：正常情况本轮没有坐实结果时按 `系统解析器 > 公共 53 > DoH > 未测速探测结果` 兜底；被限流时改为 `上一轮已坐实 IP > 本轮探测结果 > 系统 > 公共 > DoH`——被限流不代表网络坏，污染解析器的原始答案不能顶到首选。
+- **换网即重测**：清缓存与拉黑表、重采上游 DNS；只有 3 分钟内有真实请求才立刻重测一轮，空闲时只作废不烧流量。
+- **首条秒回**：DNS 预算 900ms（慢网自适应放宽到 2.5s），超时先用过期宽限内的旧答案，后台只补刷这一个域名。
 
-## 探测流量统计（三端同一口径）
+## 6. 探测流量统计
 
-只记探测**自己**收发的字节，按"当时走哪条网络"分两桶：移动数据 / WiFi，另给合计。
+只统计**探测自己**收发的字节，按"当时走哪条网络"分两桶并给合计：移动数据 / WiFi / 合计。四端界面都实时显示（每秒刷新）。
 
-| 计什么 | 不计什么 |
+- **计**：TLS 握手（每次按 2KB 入账）、HTTP 探测（请求 + 状态行 + 响应头 + 1KB 指纹或 16KB / 24KB 测速体）、DoH 查询与应答、`api.github.com/meta` 同步的响应体。
+- **不计**：给系统客户端的 DNS 应答、非 GitHub 域名的上游转发（那是你正常上网的流量）。
+- 显示值是**下限**：链路上还有 TLS 记录头与 TCP/IP 头，真实值多 5% 上下。
+- **移动数据判定**：Android 看 `ConnectivityManager`（蜂窝单独在线才算移动，双卡+WiFi 在线算 WiFi；计费 WiFi 也走省流档但记 WiFi 桶）；Windows 只有 WWAN 网卡算移动；Linux 看 `/sys/class/net` 里 `wwan*` / `rmnet*` / `DEVTYPE=wwan`；macOS 没有蜂窝口径，统一记 WiFi 桶。手机热点在桌面端表现为 WiFi，这是口径上限。
+
+| | Android | Windows | Linux | macOS |
+| --- | --- | --- | --- | --- |
+| 展示 | 主界面 3 行，每秒刷新 | 窗口 3 行，每秒刷新 | 面板卡片，1 秒轮询 | 面板卡片，1 秒轮询 |
+| 清零 | 长按那行文字 | 双击那行文字 | 删 `/var/lib/fastgithub/probe-traffic.json` 后重启 | 删 `/usr/local/var/fastgithub/probe-traffic.json` 后重启 |
+| 落盘 | `SharedPreferences` | `%LOCALAPPDATA%\FastGithubWin\traffic.txt` | `/var/lib/fastgithub/probe-traffic.json` | `/usr/local/var/fastgithub/probe-traffic.json` |
+
+界面同时显示**连通率账本**「首选可用 X%（a/b 轮）」：每轮给出的首选 IP 是否被当场坐实。
+
+## 7. 日志与版本号
+
+**日志规则四端一致**：默认粘底跟随；手动往上滚即暂停（顶部出现"已暂停跟随"，点一下回最新）；滚回底部恢复；滚到顶懒加载更早的日志并补偿位置；切后台 / 最小化 / 切回标签页一律复位粘底；未跟顿时静止 10 秒无操作自动回底。渲染窗口有界（Android 400 行环形缓冲、Windows 视图 8000 / 全量 2 万行、网页面板 DOM 最多 3000 行）；桌面端日志文件始终全量（Windows `%LOCALAPPDATA%\FastGithubWin\app.log`，Linux / macOS `/var/log/fastgithub.log`）。
+
+**日志带 `mode=lean` / `mode=standard`**：每个开关切换只写一条（`加速：开 …`、`加速：关 …`、`省流量模式：开/关 …`），探测结果、AAAA、预热节奏、限流与解除日志末尾都带当前档位，一眼看出这一轮按哪档在跑。一个退避窗口只写一条限流日志，不刷屏。
+
+**版本号**一眼可见：
+
+| 平台 | 位置 |
 | --- | --- |
-| TLS 上的 HTTP 探测请求与响应（状态行 / 响应头 / 2KB 指纹 / 32KB 测速体）、DoH 查询与应答、`api.github.com/meta` 的响应体 | 给系统客户端的 DNS 应答、非 GitHub 域名的上游转发（那是用户自己的上网流量，不是探测开销） |
+| Android | 标题右侧徽章（取自 `PackageManager`）；启动日志第一行 `应用启动 v…` |
+| Windows | 标题栏 `GitHub 加速 v…`、窗口右上角徽章、日志第一行 `应用启动 v…` |
+| Linux | 面板标题徽章 `v…`、命令行 `fastgithub version` |
+| macOS | 面板标题徽章 `v…`、命令行 `fastgithub version` |
 
-- 显示值是**下限**：链路上还有 TLS 记录头与 TCP/IP 头，实际比这个数字多 5% 上下。
-- 量级参照：一轮全量预热约 0.6–1MB；四档预热退避之后，空闲期一小时通常只有几十 KB 到几百 KB。
-- 三端都是**每秒刷新**（Linux 面板 1 秒轮询 `/api/state` 的 `traffic` 字段），数字会跟着探测实时往上爬。
-- 累计值落盘，进程/服务重启接着算。清零不弹确认：Android 长按那行文字，Windows 双击那行；Linux 面板是只读的，清零直接删 `/var/lib/fastgithub/probe-traffic.json`。
-- "移动数据 vs WiFi"的判定：Android 用 `ConnectivityManager`（双卡待机 + WiFi 在线判为 WiFi）；Windows 看网卡类型（只有 WWAN 类型算移动）；Linux 扫 `/sys/class/net`。手机热点在桌面端表现为 WiFi，会被记进 WiFi 桶——这是口径的上限，各端文档已写明。
+## 8. 能力边界
 
-## 网络变化即重测
+- 解决的是**域名被污染 / 被解析到连不通或劣质的边缘节点**；如果连到的 IP TCP 能通但被限速，DNS 层面无能为力（那需要中继，代价是让系统信任自签证书，本项目刻意不做）。
+- 不能绕过 IP 层封锁：全不可用时按上面的回退顺序给出答案，成功率不低于"关掉加速"。
+- **Android**：系统「私人 DNS」开启时查询绕过本应用，加速会失效；只处理 IPv4 UDP DNS，不接 TCP DNS。
+- **Windows**：Windows 11 的「加密 DNS」要关掉；53 端口被占用时会明确报错；被强杀后 DNS 可能还指着 `127.0.0.1`，下次启动自动还原，也可删状态文件或手动改回自动获取。
+- **Linux**：会改 `/etc/resolv.conf`（备份原文件，退出还原，`kill -9` 后下次启动自愈）；容器里请用 `--no-resolv`。
+- **macOS**：会写 `/etc/resolver/` 下四个带标记的文件，撤销时只删带标记的，用户自己建的同名文件会原样还原。
 
-换 WiFi / 插拔网线 / 切热点 / 起落 VPN 之后，旧结论不只是过期，而是指向另一个网络的地址。三端都会：清缓存与拉黑表 → 重采上游 DNS → （3 分钟内有真实请求时）立刻在新网络上重测。事件成串触发时先防抖再处理，避免同一批 IP 被连测好几遍。
+## 9. 目录与文档
 
-## 日志跟随（三端同一口径）
+```
+android/   Android 版（Kotlin + VpnService）
+windows/   Windows 版（C# / .NET 8 + WinForms）
+linux/     Linux 版（Go，单文件静态二进制）—— core / server / webui 的唯一真相源
+macos/     macOS 版（Go，launchd + /etc/resolver）；构建时由 sync-core.sh 从 linux/ 同步 core / server / webui
+```
 
-| 情形 | 行为 |
+- 各端用法、限制与版本记录：[android/README.md](android/README.md) · [windows/README.md](windows/README.md) · [linux/README.md](linux/README.md) · [macos/README.md](macos/README.md)
+- 算法参数、安全边界与设计取舍：[android/DESIGN.md](android/DESIGN.md) · [windows/DESIGN.md](windows/DESIGN.md) · [linux/DESIGN.md](linux/DESIGN.md) · [macos/DESIGN.md](macos/DESIGN.md)
+
+## 10. 最近版本
+
+| 版本（Android / Windows / Linux / macOS） | 内容 |
 | --- | --- |
-| 默认 / 新内容到达 | 粘底跟随最新一行 |
-| 手动滚动离开底部 | 暂停跟随（Windows / Linux 面板还会显示"已暂停跟随"提示） |
-| 滚回底部 | 恢复跟随 |
-| 滚到顶部 | Windows / Linux 面板向上懒加载更早的日志，插入后补偿滚动位置 |
-| 从后台 / 最小化 / 切回标签页 | 一律复位为跟随并强制滚到底 |
-| 未跟随时静止 10 秒且无任何操作 | 自动回到底部，恢复跟随 |
+| 1.0.25 / 1.0.18 / 1.0.18 / 1.0.19 | 把「被限流」和「IP 坏了」分开：限流退避与回退顺序、标准档降压力（候选 16、测速 3×24KB、复验 4、探索 1、冷启动 6、活跃 90 秒）、节奏抖动 ±15%、测速结论跨域名复用；Linux / macOS 补齐漏同步的两处（活跃间隔 90 秒、限流期回退顺序）并统一 AAAA 日志的 `mode=` |
+| 1.0.24 / 1.0.17 / 1.0.16 / 1.0.17 | 移动网络锁定省流量档、WiFi 下可选（Android 开关 / Windows「WiFi 省流」按钮 / Linux、macOS `--force-lean`） |
+| 1.0.23 / 1.0.16 / 1.0.15 / 1.0.16 | 开关切换各一条日志，探测日志统一带 `mode=` 键值 |
+| 1.0.22 / 1.0.15 / 1.0.14 / 1.0.15 | 修复关闭加速后打开省流模式时日志每秒刷屏 |
+| 1.0.21 / 1.0.14 / 1.0.13 / 1.0.14 | 流量核算补齐 TLS 握手（2KB/次）、只验 TLS 的族复验周期 ×2、冷启动"够用即停"、稳态自适应降频、强制省流量 |
 
-日志窗口都是有界的：Android 内存环形缓冲 400 行、Windows 视图 8000 行（全量 2 万行）、Linux 面板 DOM 3000 行，更早的行按需加载或丢弃，不会因为日志变多而卡顿。
-
-## 三端的差异
-
-| | Android | Windows | Linux |
-| --- | --- | --- | --- |
-| 接管方式 | `VpnService`，只把 `10.111.111.1/32` 这一条 DNS 路由进 TUN | 把活动网卡 DNS 改成 `127.0.0.1`，本程序在 53 端口应答 | 把 `/etc/resolv.conf` 的 `nameserver` 指向本机 53 |
-| 权限 | 普通应用 + 一次 VPN 授权 | 管理员（改系统 DNS 必须提权） | root（或 `--no-resolv` + 高位端口调试） |
-| 常驻形态 | 前台服务 | 单实例窗口程序 | systemd 服务 |
-| 还原 | 断开 VPN 即结束 | 启动前快照（区分静态 / DHCP），停止、关窗、崩溃三条路径都会还原 | 备份原文件（含符号链接目标），退出 / `systemctl stop` / 崩溃后下次启动都会还原 |
-| 界面 | 开关 + 日志文本 | WinForms 窗口 + 日志框 | 本地网页面板 `127.0.0.1:8787` |
-| 探测流量展示 | 主界面一行，每秒刷新，长按清零 | `_traffic` 两行，每秒刷新，双击清零 | 面板卡片，1 秒轮询 |
-| 额外风险 | 无新增信任根 | 同左 | 同左 |
-
-## 能力边界（三端都一样）
-
-本方案解决的是**域名被污染 / 被解析到连不通或劣质的边缘节点**。
-
-如果你连到的 IP **TCP 能通但带宽被限流**，DNS 层面无能为力 —— 那需要反向代理 + 本地 TLS 终结，代价是让系统信任一张自签证书（等于把全机 TLS 流量交给程序解密），本项目刻意不做。
-
-## 早期优化：Android 1.0.16 / Windows 1.0.10 / Linux 1.0.8
-
-共同变化（三端逐字一致，零净增流量）：
-
-1. 测速字节自适应：8K / 16K / 32K 三档，慢链路不再"测出超时"。
-2. 应答前两条必须不同 /24，避免同段边缘一起挂。
-3. 缓存 120 秒 + 过期宽限 60 秒：过期先用旧答案，后台只补刷这一个域名。
-4. 负缓存 10 秒：探测全灭的域名不再被反复重探。
-5. 证书除验链外再核 SAN，杀掉装根证书的透明代理。
-6. 本族没候选时从别的族借用最多 4 个（只在失败路径）。
-7. 全灭时原样转发上游 DNS，成功率不低于"关掉加速"。
-
-## 当前版本：Android 1.0.18 / Windows 1.0.12 / Linux 1.0.10
-
-新增"网络计费自适应两档"：计费网络（蜂窝 / 计费热点）自动走省流量档（候选 12、测速 2×≤16KB、预热 5 分钟一轮、3 个核心域名、TTL 180s），WiFi / 有线走标准档。同一套探测逻辑，只换参数表。
-
-新增"零净增优化包"：界面显示可控层连通率"首选可用 X%（a/b 轮）"；桌面端三路候选并集（DoH + 系统解析器 + dig 式公共 53，每源配额 8）；应答条数 2 → 4（按 /24 错开）。探测流量不增加。
+更早的轮换复验、多源候选、IPv6 / Happy Eyeballs、可用池落盘、自适应 DNS 预算、`/meta` 条件请求等改动见各端 README 的版本记录。

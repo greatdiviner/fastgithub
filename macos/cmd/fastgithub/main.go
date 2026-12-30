@@ -12,7 +12,7 @@ import (
 	"github.com/greatdiviner/fastgithub/macos/internal/system"
 )
 
-const version = "1.0.18"
+const version = "1.0.19"
 
 const usage = `FastGithub for macOS %s —— 只接管 DNS 的 GitHub 加速器
 
@@ -33,6 +33,7 @@ run 的选项：
   --log-file <path>       日志文件（默认 /var/log/fastgithub.log）
   --web <addr>            本地面板地址（默认 127.0.0.1:8787；传空串关闭）
   --resolver-dir <path>   自定义 /etc/resolver 目录（测试用）
+  --force-lean            WiFi/有线也走省流量档（移动网络始终省流，不受此开关影响）
   --verbose               打印选路细节
 `
 
@@ -80,7 +81,7 @@ func cmdRun(args []string) int {
 	webAddr := fs.String("web", "127.0.0.1:8787", "本地面板地址，空串关闭")
 	resolverDir := fs.String("resolver-dir", "", "自定义 /etc/resolver 目录")
 	// 强制省流量：热点 / 5G CPE / 某些运营商 APN 会被判成不限量，自动判档在这种场景下是错的
-	forceLean := fs.Bool("force-lean", false, "强制省流量档（忽略网络类型的自动判档）")
+	forceLean := fs.Bool("force-lean", false, "WiFi/有线也走省流量档（移动网络始终省流，不受此开关影响）")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
