@@ -2,6 +2,7 @@ package com.fastgithub.android.dns
 
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.core.Family
+import com.fastgithub.android.core.HealthStats
 import com.fastgithub.android.core.Profile
 import com.fastgithub.android.core.Profiles
 import com.fastgithub.android.core.WarmScheduler
@@ -215,11 +216,17 @@ class Accelerator(private val log: (String) -> Unit) {
             val src = if (!hasVerified) "，多源兜底" else ""
             val borrowText = if (borrowed > 0) "，借用 $borrowed" else ""
             negatives.remove(host)
+            // 连通率账本：这一轮给出的首选 IP 有没有被坐实（无内容指纹的族=TLS+SAN 通过）
+            val first = chosen.first()
+            val r0 = results.firstOrNull { it.ip == first }
+            val preferredOk = r0 != null && (r0.verified || !canConfirm)
+            HealthStats.recordRound(true, preferredOk)
             log("$host → ${chosen.take(3).joinToString("/")}  [${results.size}/${usable.size} 可用，$confirmText，$rateText$src$borrowText]")
             log("  $host 来源：DoH ${fromDoh.size} / 系统 ${fromSystem.size} / 公共 ${fromPublic.size} / 池 ${pool.snapshot(family).size}")
         } else {
             // 记负缓存：10 秒内同类查询直接走"回退上游"，不再重探这一轮。
             negatives[host] = System.currentTimeMillis()
+            HealthStats.recordRound(false, false)
             log("$host 无可用候选（DoH ${fromDoh.size} / 上游 ${fromSystem.size} / 池 ${pool.snapshot(family).size}），${Profiles.negativeMs / 1000} 秒内不重探，直接走上游")
         }
         return chosen
