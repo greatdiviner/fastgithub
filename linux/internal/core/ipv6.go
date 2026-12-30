@@ -43,6 +43,13 @@ const (
 	v6FuseFor = 30 * time.Minute
 )
 
+// v6ch 是进程级单例，与 Traffic / Health 同一风格：本程序只有一个加速器实例，
+// 而换网时（cmd 层）需要能直接作废它，不必再绕一层字段。
+var v6ch = newV6State()
+
+// ResetV6Channel 换网时由 cmd 层在 accel.OnNetworkChanged() 之后调用。
+func ResetV6Channel() { v6ch.reset() }
+
 type v6State struct {
 	mu        sync.Mutex
 	cache     map[string]*entry
@@ -110,10 +117,7 @@ func (s *v6State) reset() {
 
 // V6Status 给 WebUI / 日志用。
 func (a *Accelerator) V6Status() (enabled bool, fuseFor time.Duration, lastOK time.Time) {
-	s := a.v6
-	if s == nil {
-		return false, 0, time.Time{}
-	}
+	s := v6ch
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if d := time.Until(s.fuseUntil); d > 0 {
@@ -127,10 +131,10 @@ func (a *Accelerator) V6Status() (enabled bool, fuseFor time.Duration, lastOK ti
 // 客户端会自然退回 A（这就是"不给"的正确表达方式）。
 func (a *Accelerator) ResolveAAAA(host string) []net.IP {
 	fam := FamilyOf(host)
-	if fam == "" || a.v6 == nil {
+	if fam == "" {
 		return nil
 	}
-	s := a.v6
+	s := v6ch
 	if s.fused() {
 		return nil
 	}
@@ -178,19 +182,17 @@ func (a *Accelerator) ResolveAAAAWithin(host string, budget time.Duration) []net
 		}
 	case <-ctx.Done():
 	}
-	if a.v6 == nil {
-		return nil
-	}
-	a.v6.mu.Lock()
-	defer a.v6.mu.Unlock()
-	if e, ok := a.v6.cache[host]; ok && e.ips != nil {
+
+	v6ch.mu.Lock()
+	defer v6ch.mu.Unlock()
+	if e, ok := v6ch.cache[host]; ok && e.ips != nil {
 		return e.ips
 	}
 	return nil
 }
 
 func (a *Accelerator) computeV6(ctx context.Context, host string, fam Family) []net.IP {
-	s := a.v6
+	s := v6ch
 	s.mu.Lock()
 	s.resolves++
 	s.mu.Unlock()
@@ -319,12 +321,9 @@ func (a *Accelerator) computeV6(ctx context.Context, host string, fam Family) []
 }
 
 func (a *Accelerator) storeV6(host string, ips []net.IP, ttl time.Duration) {
-	if a.v6 == nil {
-		return
-	}
-	a.v6.mu.Lock()
-	a.v6.cache[host] = &entry{ips: ips, at: time.Now(), ttl: ttl}
-	a.v6.mu.Unlock()
+	v6ch.mu.Lock()
+	v6ch.cache[host] = &entry{ips: ips, at: time.Now(), ttl: ttl}
+	v6ch.mu.Unlock()
 }
 
 func countVerified(rs []*Result) int {
