@@ -18,6 +18,8 @@ import com.fastgithub.android.core.Domains
 import com.fastgithub.android.dns.Accelerator
 import com.fastgithub.android.dns.DnsCodec
 import com.fastgithub.android.core.WarmScheduler
+import com.fastgithub.android.core.HealthStats
+import com.fastgithub.android.core.TrafficMeter
 import com.fastgithub.android.net.NetMonitor
 import com.fastgithub.android.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +54,9 @@ class GithubVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        // 先把累计流量读回来，再往后的一切探测才开始记账
+        TrafficMeter.init(this)
+        HealthStats.init(this)
         accelerator = Accelerator { AppState.log(it) }
         upstream = UpstreamDns(this)
     }
@@ -145,10 +150,16 @@ class GithubVpnService : VpnService() {
                     val interval = WarmScheduler.intervalMs(idle)
                     if (interval != lastLoggedInterval) {
                         lastLoggedInterval = interval
-                        AppState.log(if (interval == WarmScheduler.ACTIVE_INTERVAL_MS)
-                            "预热节奏：60 秒一轮（检测到 GitHub 请求）"
+                        AppState.log(if (idle < WarmScheduler.ACTIVE_WINDOW_MS)
+                            "预热节奏：${WarmScheduler.describe(interval)}一轮（检测到 GitHub 请求，${com.fastgithub.android.core.Profiles.current.label}档）"
                         else
                             "空闲 ${idle / 60_000} 分钟，预热间隔放宽到 ${WarmScheduler.describe(interval)}")
+                    }
+                    // 过期补刷优先：只刷刚过期的那几个域名，比跑一整套预热省得多。
+                    val stale = accelerator.consumeStaleHosts()
+                    if (stale.isNotEmpty()) {
+                        runCatching { accelerator.refreshHosts(stale) }
+                            .onFailure { AppState.log("补刷异常：${it.message}") }
                     }
                     val due = accelerator.consumeWarmRequest() || now >= nextWarmAt
                     if (due) {
@@ -286,7 +297,11 @@ class GithubVpnService : VpnService() {
 
         private const val MTU = 1500
         private const val TTL_SEC = 60
-        private const val MAX_ANSWERS = 2
+        /**
+         * 一次应答给几条 A 记录：4 条（按 /24 错开）。
+         * 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
+         */
+        private const val MAX_ANSWERS = 4
         private const val DNS_BUDGET_MS = 900L
 
         fun start(ctx: Context) {
