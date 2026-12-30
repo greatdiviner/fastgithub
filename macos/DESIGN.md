@@ -100,7 +100,7 @@ Linux 用 `/proc/net/route` 指纹。macOS 上要探测"网络路径变了"，�
 | 方案 | 漏报场景 |
 | --- | --- |
 | `route -n get -inet default` | 接口与网关都不变、但换了 AP / 换了 DHCP 上游 DNS |
-| `netstat -rn` | 同上，且输出长、解析脏 |
+| `netstat -rn` | 同上，且输出长、解析脆 |
 | **`scutil --nwi`** | 基本没有：接口名、接口 IPv4/v6 地址、IPv4/v6 是否可达都进了指纹 |
 
 `--nwi` 的输出里带时间戳/计数器类字段，整段哈希会周期性误报"换网"，所以只取
@@ -161,9 +161,11 @@ module 路径与品牌串。要改算法：改 `linux/` → 跑 `macos/sync-core
 - **崩溃残留**：`kill -9` 后 resolver 文件仍在，GitHub 系域名解析会失败（其它域名
   不受影响）。下次启动自愈，或 `sudo fastgithub restore`。这是"只接管、不做代理"
   架构下无法消除的窗口，但影响面已从天级压到"几个域名"。
-- **IPv6 未接入**：加速域名的 AAAA 目前回 NODATA。IPv6 + Happy Eyeballs 会把
-  AAAA 应答打开（同时给 A 与 AAAA，让客户端自己按 RFC 8305 竞速），届时探测候选
-  会增加约 4 个/域名，流量小幅上升——四端需要一起改，单独一端打开会造成行为不一致。
+- **IPv6 通道已接入（1.0.12），但只在 Go 两端生效**：加速域名的 AAAA 会按需探测、
+  只回实测坐实的地址（≤2 条），一条不成就 NODATA。Android（Kotlin）/ Windows（C#）
+  仍一律 NODATA —— 等价于"该族不可用"，客户端按 RFC 8305 直接退回 IPv4，
+  行为与旧版一致、无流量增长，待下一轮补齐。
+  **为什么不凑数**：随手填满 AAAA 会让 Happy Eyeballs 掉进 v6 失败分支，反而比不给更慢。
 - **本仓库的产物是在 Linux 上交叉编译的**（`CGO_ENABLED=0`，纯 Go）。构建与 12 项
   离线自检都已通过，但**没有在真机 macOS 上跑过**：`launchctl bootstrap`、
   `scutil --nwi` 的字段、`/etc/resolver` 生效时延都需要在真机确认。README 第 7 节
@@ -178,3 +180,9 @@ module 路径与品牌串。要改算法：改 `linux/` → 跑 `macos/sync-core
 2. `dscacheutil -q host -a name raw.githubusercontent.com` 是否返回探测出的 IP
    （而不是 DoH 原始结果）；
 3. Ctrl+C / `bootout` 之后 `ls /etc/resolver` 是否为空（只剩用户自己的文件）。
+
+---
+
+## 轮换复验与降流量（1.0.13）
+
+与 Linux 1.0.12 同一实现、同一参数表（core 由 `sync-core.sh` 同步）：轮换复验账本、两阶段探测（测速复用同一条连接）、测速平滑与首选迟滞、`pool-cache.json` 落盘、自适应 DNS 预算、`/meta` 的 `If-None-Match`、1KB 指纹读取、6 条 /24 轮转应答。详见 `../linux/DESIGN.md`。
