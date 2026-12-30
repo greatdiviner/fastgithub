@@ -140,6 +140,8 @@ class GithubVpnService : VpnService() {
         // 让选路在 DoH 无结果时能用底层网络真实的系统解析器兜底。
         accelerator.systemResolver = { h -> upstream.queryA(h) }
         accelerator.publicResolver = { h -> upstream.queryPublicA(h) }
+        accelerator.systemResolver6 = { h -> upstream.queryAAAA(h) }
+        accelerator.publicResolver6 = { h -> upstream.queryPublicAAAA(h) }
 
         AppState.accelerator = accelerator
         scope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { s ->
@@ -235,10 +237,12 @@ class GithubVpnService : VpnService() {
         // 上层真的在问 GitHub：这就是预热该不该跑的判据
         accelerator.noteDemand()
 
-        // 加速域名只要 A：AAAA 回 NODATA，把客户端逼到 IPv4，
-        // 避免它走 IPv6 绕过我们的选路（IPv6 路径我们既没测速也没有可用 IP 池）。
+        // Happy Eyeballs（RFC 8305）的服务端一侧：客户端拿到 A 与 AAAA 会自己并行竞速，
+        // 我们只保证每条 AAAA 都是实测坐实过的（最多 2 条）；拿不到就回 NODATA，客户端自然退回 IPv4。
         if (isAAAA) {
-            return DnsCodec.buildResponse(q, emptyList(), ttl = TTL_SEC)
+            val v6 = runBlocking { accelerator.resolveAAAAWithin(host, accelerator.budgetFor(DNS_BUDGET_MS)) }
+            val bytes6 = v6.take(V6_MAX_ANSWERS).mapNotNull { DnsCodec.ipToBytes(it, DnsCodec.TYPE_AAAA) }
+            return DnsCodec.buildResponse(q, bytes6, ttl = TTL_SEC)
         }
 
         val ips = runBlocking { accelerator.resolveWithin(host, accelerator.budgetFor(DNS_BUDGET_MS)) }
@@ -305,6 +309,8 @@ class GithubVpnService : VpnService() {
          * 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
          */
         private const val MAX_ANSWERS = 6
+        /** AAAA 只回 2 条：HE 先用排头那条，第二条留一次重试。 */
+        private const val V6_MAX_ANSWERS = 2
         private const val DNS_BUDGET_MS = 900L
 
         fun start(ctx: Context) {
