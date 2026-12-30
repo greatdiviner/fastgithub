@@ -23,9 +23,14 @@ type Result struct {
 	// Verified 表示内容指纹真的命中了：不光状态行对，还真读到了该族应有的内容。
 	// false 不代表不可用（可能只是 body 没读全），只代表"没坐实"。
 	Verified bool
-	// RateKbps 是实测下载速率（kbps），0 表示只做了握手 + 2KB 校验、没测。
+	// RateKbps 是实测下载速率（kbps），0 表示只做了握手 + 1KB 校验、没测。
 	// 单位换算：bytes*8 / ms 就是 kbps（1 bit/ms = 1 kbps）。
 	RateKbps int
+	// VerifiedAt 是"最近一次坐实（内容指纹命中 / 无指纹族的 TLS+SAN 通过）"的时刻；
+	// 轮换复验靠它判断某条结论还能信多久。
+	VerifiedAt time.Time
+	// RateAt 是"最近一次定量测速"的时刻；TTL 内不再重新下载测速。
+	RateAt time.Time
 }
 
 // 探测超时。与 Windows / Android 版保持相同量级：
@@ -37,7 +42,9 @@ const (
 
 	// bodyCap 是一次探测最多读的响应体字节数；bodyReadMs 是读它的独立小预算。
 	// 读不到就降级（Verified=false），绝不因为它拖垮整次探测。
-	bodyCap    = 2048
+	// bodyCap 1024：指纹都出现在响应体最开头（<!DOCTYPE / <html / "resources"），
+	// 读 1KB 已足够核验，且比 2KB 省一半正文流量。
+	bodyCap    = 1024
 	bodyReadMs = 400 * time.Millisecond
 
 	// 定量测速时 body 的预算：32KB 在 1Mbps 上也要 260ms，400ms 会误判成慢。
@@ -103,17 +110,34 @@ func (p *Prober) ProbeRate(ctx context.Context, host string, ip net.IP, fam Fami
 }
 
 func (p *Prober) probeWith(ctx context.Context, host string, ip net.IP, fam Family, rateBytes int) *Result {
-	addr := net.JoinHostPort(ip.String(), "443")
+	conn, tcpMs, err := dialIP(ctx, ip)
+	if err != nil {
+		return nil
+	}
+	return p.probeConn(ctx, host, ip, fam, conn, tcpMs, rateBytes)
+}
 
-	// 第一段：TCP
+// dialIP 只做 TCP 建连（零应用层字节），把耗时与连接交回给调用方。
+// 两阶段探测里先对全部候选建连、按建连耗时挑出测速对象，再把这条连接
+// 直接交给 probeConn 继续 TLS —— 测速与校验共用同一条连接，不再重开一次握手。
+func dialIP(ctx context.Context, ip net.IP) (net.Conn, int64, error) {
+	addr := net.JoinHostPort(ip.String(), "443")
 	t0 := time.Now()
 	d := net.Dialer{Timeout: tcpTimeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil
+		return nil, 0, err
 	}
-	tcpMs := time.Since(t0).Milliseconds()
+	return conn, time.Since(t0).Milliseconds(), nil
+}
 
+// ProbeConn 在调用方已建好的 TCP 连接上继续 TLS + 族级 HTTP 校验。
+// rateBytes > 0 时这一次读取同时充当定量测速（不再另开连接、不再重复下载）。
+func (p *Prober) ProbeConn(ctx context.Context, host string, ip net.IP, fam Family, conn net.Conn, tcpMs int64, rateBytes int) *Result {
+	return p.probeConn(ctx, host, ip, fam, conn, tcpMs, rateBytes)
+}
+
+func (p *Prober) probeConn(ctx context.Context, host string, ip net.IP, fam Family, conn net.Conn, tcpMs int64, rateBytes int) *Result {
 	// 第二段：TLS。ServerName 既做 SNI 也做主机名校验：
 	// 我们连的是 IP，但要求证书对 host 有效——这正是真实客户端的行为，
 	// 所以这里不做任何"放行"（不设 InsecureSkipVerify）。
@@ -149,6 +173,9 @@ func (p *Prober) probeWith(ctx context.Context, host string, ip net.IP, fam Fami
 		code, body, n, ms, err := httpCheck(tlsConn, host, rule, capBytes, readMs)
 		if n > 0 && ms > 0 {
 			res.RateKbps = int(int64(n) * 8 / ms)
+			if rateBytes > 0 {
+				res.RateAt = time.Now()
+			}
 		}
 		if err != nil {
 			// 读不到状态行 = 对端不按 HTTP 应答。降级通过，不否决：
@@ -172,6 +199,14 @@ func (p *Prober) probeWith(ctx context.Context, host string, ip net.IP, fam Fami
 
 	if res.Verdict == VerdictReject {
 		return nil
+	}
+	if res.Verified {
+		res.VerifiedAt = time.Now()
+	} else if !ok || rule.SkipHTTP() {
+		// 无 HTTP 校验的族：TLS + 证书 SAN 通过即"可信"，没有内容指纹可比。
+		if res.Verdict == VerdictAccept {
+			res.VerifiedAt = time.Now()
+		}
 	}
 	return res
 }

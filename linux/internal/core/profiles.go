@@ -111,3 +111,60 @@ func ProfileWarmHosts() []string {
 	}
 	return WarmHosts
 }
+
+// ---- 轮换复验（1.0.12 起）----
+//
+// 旧做法：每轮到点就把整池 24 个候选全量重探一遍、再给最快的 4 个各下一遍 32KB 测速，
+// 一侧约 290KB/轮。可实际上"已验证过的结论"在几分钟内是稳定的：
+// 每轮只需要把首选 IP 复验一次、再把最老的几条轮换着复验，新候选少量探索即可。
+// 结论：流量降一个量级，连通率不降（首选每轮都是当场验过的）。
+
+// ProfileConfirmTTL 一条"已坐实"结论可以信多久（超过就安排轮换复验）。
+func ProfileConfirmTTL() time.Duration {
+	if IsLean() {
+		return 8 * time.Minute
+	}
+	return 5 * time.Minute
+}
+
+// ProfileReverifyPerRound 每轮最多复验几条已坐实结论（含首选那一条）。
+func ProfileReverifyPerRound() int {
+	if IsLean() {
+		return 3
+	}
+	return 6
+}
+
+// ProfileDiscoverPerRound 每轮最多探索几个"还没坐实过"的新候选。
+func ProfileDiscoverPerRound() int {
+	if IsLean() {
+		return 1
+	}
+	return 2
+}
+
+// ProfileDiscoverHealthy 已坐实数量达到这个数，就认为池子够用：
+// 探索降到隔轮 1 个，把流量省下来。
+const ProfileDiscoverHealthy = 6
+
+// ProfileRateTTL 定量测速结论的有效期：期内不再重复下载 32KB。
+func ProfileRateTTL() time.Duration {
+	if IsLean() {
+		return 15 * time.Minute
+	}
+	return 10 * time.Minute
+}
+
+// ProfileAdaptiveBudget 按实测握手时延给出 DNS 应答预算：
+// 慢网（RTT 200ms+）里 900ms 连 TCP+TLS+HTTP 都不够，会把真可用的 IP 误判为不可用。
+// 慢网放宽（最多 2.5s，仍远小于客户端 5s 重试），快网保持 900ms。
+func ProfileAdaptiveBudget(base, ewmaMs time.Duration) time.Duration {
+	b := 3*ewmaMs + 400*time.Millisecond
+	if b < base {
+		b = base
+	}
+	if b > 2500*time.Millisecond {
+		b = 2500 * time.Millisecond
+	}
+	return b
+}
