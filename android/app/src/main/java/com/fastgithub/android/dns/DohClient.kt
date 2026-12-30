@@ -58,7 +58,7 @@ class DohClient {
                                 else {
                                     val bytes = resp.body?.bytes()
                                     received = bytes?.size ?: 0
-                                    if (bytes == null) emptyList() else DnsCodec.parseAAnswers(bytes)
+                                    if (bytes == null) emptyList() else DnsCodec.parseAnswers(bytes, qtype)
                                 }
                             }
                         }.getOrElse { emptyList() }

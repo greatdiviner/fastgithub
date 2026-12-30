@@ -110,9 +110,15 @@ object DnsCodec {
         ttl: Int = 60,
         rcode: Int = 0,
     ): ByteArray {
-        val answers = if (q.qtype == TYPE_A) ips else emptyList()
+        // 按查询类型挑地址：A 只回 4 字节 v4，AAAA 只回 16 字节 v6（1.0.20 起支持 Happy Eyeballs）
+        val answers = when (q.qtype) {
+            TYPE_A -> ips.filter { it.size == 4 }
+            TYPE_AAAA -> ips.filter { it.size == 16 }
+            else -> emptyList()
+        }
         val optBytes = if (q.ednsPresent) 11 else 0
-        val size = 12 + q.questionBytes.size + answers.size * 16 + optBytes
+        var size = 12 + q.questionBytes.size + optBytes
+        for (ip in answers) size += 12 + ip.size
         val out = ByteArray(size)
         var p = 0
 
@@ -132,11 +138,11 @@ object DnsCodec {
         for (ip in answers) {
             out[p++] = 0xC0.toByte()   // 名字压缩指针 → 指向 offset 12
             out[p++] = 0x0C.toByte()
-            w16(out, p, TYPE_A); p += 2
+            w16(out, p, q.qtype); p += 2
             w16(out, p, CLASS_IN); p += 2
             w32(out, p, ttl.toLong()); p += 4
-            w16(out, p, 4); p += 2
-            ip.copyInto(out, p); p += 4
+            w16(out, p, ip.size); p += 2
+            ip.copyInto(out, p); p += ip.size
         }
 
         if (q.ednsPresent) {
@@ -184,8 +190,12 @@ object DnsCodec {
 
     // -------------------------------------------------------- 从应答中取 A 记录
 
-    fun parseAAnswers(msg: ByteArray): List<String> {
+    fun parseAAnswers(msg: ByteArray): List<String> = parseAnswers(msg, TYPE_A)
+
+    /** 按查询类型解析地址记录：A → 4 字节，AAAA → 16 字节（兼容名字压缩指针）。 */
+    fun parseAnswers(msg: ByteArray, qtype: Int = TYPE_A): List<String> {
         if (msg.size < 12) return emptyList()
+        if (u16(msg, 2) and 0x0200 != 0) return emptyList() // TC 截断，不可信
         // 头部布局：ID(0) FLAGS(2) QDCOUNT(4) ANCOUNT(6) NSCOUNT(8) ARCOUNT(10)
         val an = u16(msg, 6)
         if (an == 0) return emptyList()
@@ -204,13 +214,16 @@ object DnsCodec {
             val type = u16(msg, p)
             val rdlen = u16(msg, p + 8)
             val rdata = p + 10
-            if (type == TYPE_A && rdlen == 4 && rdata + 4 <= msg.size) {
+            if (qtype == TYPE_A && type == TYPE_A && rdlen == 4 && rdata + 4 <= msg.size) {
                 out.add(
                     "${msg[rdata].toInt() and 0xFF}." +
                         "${msg[rdata + 1].toInt() and 0xFF}." +
                         "${msg[rdata + 2].toInt() and 0xFF}." +
                         "${msg[rdata + 3].toInt() and 0xFF}"
                 )
+            } else if (qtype == TYPE_AAAA && type == TYPE_AAAA && rdlen == 16 && rdata + 16 <= msg.size) {
+                val raw = msg.copyOfRange(rdata, rdata + 16)
+                runCatching { java.net.InetAddress.getByAddress(raw).hostAddress }.getOrNull()?.let { out.add(it) }
             }
             p = rdata + rdlen
         }
@@ -258,5 +271,16 @@ object DnsCodec {
             out[i] = v.toByte()
         }
         return out
+    }
+
+    /** 按查询类型把地址字符串转成 rdata 字节：A 只接受 IPv4，AAAA 只接受 IPv6。 */
+    fun ipToBytes(ip: String, qtype: Int): ByteArray? {
+        if (qtype == TYPE_A) return ipToBytes(ip)
+        if (qtype != TYPE_AAAA) return null
+        if (!ip.contains(':')) return null
+        val addr = runCatching { java.net.InetAddress.getByName(ip) }.getOrNull() ?: return null
+        if (addr is java.net.Inet4Address) return null
+        val b = addr.address
+        return if (b.size == 16) b else null
     }
 }

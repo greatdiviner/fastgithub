@@ -44,10 +44,15 @@ class UpstreamDns(private val ctx: Context) {
      * 这里给出的就是那个可用的答案——否则候选项为 0 会直接变成 NODATA，
      * 表现就是"关掉加速能上、开了反而上不了"。
      */
-    suspend fun queryA(host: String, timeoutMs: Int = 1200): List<String> = withContext(Dispatchers.IO) {
-        val q = DnsCodec.buildDohQuery(host, DnsCodec.TYPE_A)
+    suspend fun queryA(host: String, timeoutMs: Int = 1200): List<String> = queryType(host, DnsCodec.TYPE_A, timeoutMs)
+
+    /** 同 [queryA]，但问 AAAA（IPv6 候选）。系统 DNS 同样能答 AAAA。 */
+    suspend fun queryAAAA(host: String, timeoutMs: Int = 1200): List<String> = queryType(host, DnsCodec.TYPE_AAAA, timeoutMs)
+
+    private suspend fun queryType(host: String, qtype: Int, timeoutMs: Int): List<String> = withContext(Dispatchers.IO) {
+        val q = DnsCodec.buildDohQuery(host, qtype)
         val resp = forward(q, timeoutMs) ?: return@withContext emptyList()
-        runCatching { DnsCodec.parseAAnswers(resp) }.getOrDefault(emptyList())
+        runCatching { DnsCodec.parseAnswers(resp, qtype) }.getOrDefault(emptyList())
     }
 
     /**
@@ -60,14 +65,18 @@ class UpstreamDns(private val ctx: Context) {
      * 注意：明文 53 在国内会被污染，所以这一路只当"补充候选"，绝不当"最终答案"——
      * 污染的地址会在 TLS/内容校验那一步被剔掉。
      */
-    suspend fun queryPublicA(host: String, timeoutMs: Int = 900): List<String> = withContext(Dispatchers.IO) {
-        val q = DnsCodec.buildDohQuery(host, DnsCodec.TYPE_A)
+    suspend fun queryPublicA(host: String, timeoutMs: Int = 900): List<String> = queryPublicType(host, DnsCodec.TYPE_A, timeoutMs)
+
+    suspend fun queryPublicAAAA(host: String, timeoutMs: Int = 900): List<String> = queryPublicType(host, DnsCodec.TYPE_AAAA, timeoutMs)
+
+    private suspend fun queryPublicType(host: String, qtype: Int, timeoutMs: Int): List<String> = withContext(Dispatchers.IO) {
+        val q = DnsCodec.buildDohQuery(host, qtype)
         PUBLIC_SERVERS.map { name ->
             async {
                 runCatching {
                     val addr = InetAddress.getByName(name)
                     val resp = forwardTo(q, addr, timeoutMs) ?: return@runCatching emptyList<String>()
-                    DnsCodec.parseAAnswers(resp)
+                    DnsCodec.parseAnswers(resp, qtype)
                 }.getOrDefault(emptyList())
             }
         }.awaitAll().flatten().distinct()
