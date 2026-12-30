@@ -1,6 +1,7 @@
 package com.fastgithub.android.probe
 
 import com.fastgithub.android.core.Family
+import com.fastgithub.android.core.TrafficMeter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -39,6 +40,8 @@ class GithubMeta {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use false
                 val text = resp.body?.string() ?: return@use false
+                // /meta 的响应体就是几 KB 的网段表，同步一次记一次（非移动数据期间会被丢弃）
+                TrafficMeter.add((META_REQ_OVERHEAD + text.length).toLong())
                 val obj = JSONObject(text)
 
                 inject(obj.optJSONArray("web"), Family.WEB, pool)
@@ -112,6 +115,8 @@ class GithubMeta {
     }
 
     companion object {
+        /** /meta 的请求行与头部（Accept/UA/Host）估算值。 */
+        private const val META_REQ_OVERHEAD = 260
         private const val SYNC_INTERVAL_MS = 6L * 60 * 60 * 1000
         private const val PER_CIDR = 5
         private const val MAX_INJECT = 24

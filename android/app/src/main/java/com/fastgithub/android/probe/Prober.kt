@@ -2,6 +2,7 @@ package com.fastgithub.android.probe
 
 import com.fastgithub.android.core.Family
 import com.fastgithub.android.core.HttpRule
+import com.fastgithub.android.core.TrafficMeter
 import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -106,6 +107,9 @@ class Prober {
                     // 没有内容指纹的族（HEAD/POST）状态行通过即算坐实
                     verified = rule.needles.isEmpty() || containsAny(probe.head, rule.needles)
                 }
+                // 证书必须"是给这个域名的"：只验链会被装了根证书的企业/运营商代理骗过去，
+                // 内容指纹能拦网页，却拦不住 API 的 JSON（JSON 指纹天然弱）。核 SAN 零流量。
+                if (verified && !sanMatchesHost(ssl, host)) verified = false
                 // code == null 表示没读到状态行（超时/对端不支持 HTTP）→ 降级为 TLS 可用
                 if (probe.bytes > 0 && probe.ms > 0) {
                     rateKbps = (probe.bytes.toLong() * 8 / probe.ms).toInt()
@@ -134,6 +138,9 @@ class Prober {
      *
      * 反封锁：请求头是完整桌面 Chrome 头，Accept-Encoding 固定 identity（要能核对明文），
      * 首页带 Range 只取 2KB，不发送 Cookie / Referer，一个 IP 一次探测只发一个请求。
+     *
+     * 流量：函数内自己记"这一轮真实收发多少字节"，任何早退（读不到状态行、状态码不对、
+     * 指纹不需要）都照样记账——请求已经上线了，流量就是花掉了，不能因为探测失败就不算。
      */
     private fun httpCheck(
         ssl: SSLSocket,
@@ -142,60 +149,99 @@ class Prober {
         capBytes: Int,
         readMs: Int,
     ): HttpProbe {
-        val req = buildString {
-            append(rule.method).append(' ').append(rule.path).append(" HTTP/1.1\r\n")
-            append("Host: ").append(host).append("\r\n")
-            append("User-Agent: ").append(BROWSER_UA).append("\r\n")
-            append("Accept: ").append(ACCEPT_HEADER).append("\r\n")
-            append("Accept-Language: ").append(ACCEPT_LANGUAGE).append("\r\n")
-            append("Accept-Encoding: identity\r\n")
-            rule.range?.let { append("Range: ").append(it).append("\r\n") }
-            append("Connection: close\r\n")
-            if (rule.method == "POST") append("Content-Length: 0\r\n")
-            append("\r\n")
-        }
-        ssl.outputStream.apply {
-            write(req.toByteArray(Charsets.ISO_8859_1))
-            flush()
-        }
-
-        val input = ssl.inputStream
-        val line = readLine(input, 1024) ?: return HttpProbe(null, null, 0, 0)
-        val code = line.split(' ').getOrNull(1)?.toIntOrNull() ?: return HttpProbe(null, null, 0, 0)
-
-        // 不需要内容、或状态已经明确不对：到此为止，不浪费带宽
-        if (rule.needles.isEmpty() || !rule.accept(code)) return HttpProbe(code, null, 0, 0)
-
-        // 跳过响应头（找到空行）
-        var headerBytes = 0
-        while (headerBytes < 8192) {
-            val h = readLine(input, 2048) ?: return HttpProbe(code, null, 0, 0)
-            headerBytes += h.length + 2
-            if (h.isEmpty()) break
-        }
-
-        // 读满 capBytes 字节或 readMs 用完就放手（服务端忽略 Range 时也不会拖全量）。
-        // 同时统计"字节数 / 耗时"，这就是这一轮的实测吞吐。
-        ssl.soTimeout = readMs
-        val t0 = System.nanoTime()
-        val head = java.io.ByteArrayOutputStream(minOf(capBytes, BODY_CAP))
-        val buf = ByteArray(512)
-        var total = 0
-        while (total < capBytes) {
-            val want = minOf(buf.size, capBytes - total)
-            val n = try {
-                input.read(buf, 0, want)
-            } catch (_: Exception) {
-                break
+        var sent = 0
+        var received = 0
+        try {
+            val req = buildString {
+                append(rule.method).append(' ').append(rule.path).append(" HTTP/1.1\r\n")
+                append("Host: ").append(host).append("\r\n")
+                append("User-Agent: ").append(BROWSER_UA).append("\r\n")
+                append("Accept: ").append(ACCEPT_HEADER).append("\r\n")
+                append("Accept-Language: ").append(ACCEPT_LANGUAGE).append("\r\n")
+                append("Accept-Encoding: identity\r\n")
+                rule.range?.let { append("Range: ").append(it).append("\r\n") }
+                append("Connection: close\r\n")
+                if (rule.method == "POST") append("Content-Length: 0\r\n")
+                append("\r\n")
             }
-            if (n <= 0) break
-            total += n
-            if (head.size() < BODY_CAP) {
-                head.write(buf, 0, minOf(n, BODY_CAP - head.size()))
+            val reqBytes = req.toByteArray(Charsets.ISO_8859_1)
+            ssl.outputStream.apply {
+                write(reqBytes)
+                flush()
+            }
+            sent += reqBytes.size
+
+            val input = ssl.inputStream
+            val line = readLine(input, 1024) ?: return HttpProbe(null, null, 0, 0)
+            received += line.length + 2
+            val code = line.split(' ').getOrNull(1)?.toIntOrNull() ?: return HttpProbe(null, null, 0, 0)
+
+            // 不需要内容、或状态已经明确不对：到此为止，不浪费带宽
+            if (rule.needles.isEmpty() || !rule.accept(code)) return HttpProbe(code, null, 0, 0)
+
+            // 跳过响应头（找到空行）
+            var headerBytes = 0
+            while (headerBytes < 8192) {
+                val h = readLine(input, 2048) ?: return HttpProbe(code, null, 0, 0)
+                headerBytes += h.length + 2
+                if (h.isEmpty()) break
+            }
+            received += headerBytes
+
+            // 读满 capBytes 字节或 readMs 用完就放手（服务端忽略 Range 时也不会拖全量）。
+            // 同时统计"字节数 / 耗时"，这就是这一轮的实测吞吐。
+            ssl.soTimeout = readMs
+            val t0 = System.nanoTime()
+            val head = java.io.ByteArrayOutputStream(minOf(capBytes, BODY_CAP))
+            val buf = ByteArray(512)
+            var total = 0
+            while (total < capBytes) {
+                val want = minOf(buf.size, capBytes - total)
+                val n = try {
+                    input.read(buf, 0, want)
+                } catch (_: Exception) {
+                    break
+                }
+                if (n <= 0) break
+                total += n
+                if (head.size() < BODY_CAP) {
+                    head.write(buf, 0, minOf(n, BODY_CAP - head.size()))
+                }
+            }
+            val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+            received += total
+            return HttpProbe(code, head.toByteArray(), total, ms)
+        } finally {
+            // 计入探测流量（非移动数据期间 TrafficMeter 自己会丢弃）
+            TrafficMeter.add((sent + received).toLong())
+        }
+    }
+
+    /**
+     * 证书的 SAN 是否包含目标域名（支持 *. 一级通配）。
+     *
+     * 拿不到证书时返回 true：我们没有证据说它不对，就不该因此降级——
+     * 这条只用来"发现"（把可疑连接从坐实名单里摘出来），不用来"否决"。
+     */
+    private fun sanMatchesHost(ssl: SSLSocket, host: String): Boolean {
+        val cert = runCatching {
+            ssl.session.peerCertificates.firstOrNull() as? java.security.cert.X509Certificate
+        }.getOrNull() ?: return true
+        val sans = runCatching { cert.subjectAlternativeNames }.getOrNull() ?: return true
+        val target = host.lowercase()
+        for (entry in sans) {
+            val type = entry.getOrNull(0) as? Int ?: continue
+            if (type != 2) continue                      // 2 = dNSName
+            val value = (entry.getOrNull(1) as? String)?.lowercase() ?: continue
+            if (value == target) return true
+            if (value.startsWith("*.")) {
+                val suffix = value.substring(1)           // ".github.com"
+                if (target.endsWith(suffix) && target.indexOf('.') == target.length - suffix.length) {
+                    return true                          // 只允许一层通配
+                }
             }
         }
-        val ms = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-        return HttpProbe(code, head.toByteArray(), total, ms)
+        return false
     }
 
     /** 大小写不敏感的子串匹配（chunked 传输下内容前会夹 chunk 长度行，用包含判断即可）。 */

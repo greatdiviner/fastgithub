@@ -2,6 +2,8 @@ package com.fastgithub.android.dns
 
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.core.Family
+import com.fastgithub.android.core.Profile
+import com.fastgithub.android.core.Profiles
 import com.fastgithub.android.core.WarmScheduler
 import com.fastgithub.android.probe.GithubMeta
 import com.fastgithub.android.probe.IpPool
@@ -33,6 +35,16 @@ class Accelerator(private val log: (String) -> Unit) {
     private val cache = ConcurrentHashMap<String, Entry>()
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val blacklist = ConcurrentHashMap<String, Long>()
+
+    /**
+     * 负缓存：这个域名刚刚探测过、确实一个能用的都没有。10 秒内不再重探。
+     * 没有它的话，探测全灭的域名（比如内容指纹一条都不中的）会被上层每问一次就重探 24 个候选，
+     * 一秒能烧掉几百 KB，而结果一样是"回退上游"。
+     */
+    private val negatives = ConcurrentHashMap<String, Long>()
+
+    /** 缓存刚过期、等后台补刷一轮的域名（stale-while-revalidate）。 */
+    private val staleHosts = ConcurrentHashMap.newKeySet<String>()
     private val sem = Semaphore(PROBE_PARALLEL)
 
     /**
@@ -75,17 +87,33 @@ class Accelerator(private val log: (String) -> Unit) {
 
     suspend fun resolve(host: String): List<String> {
         val family = Domains.familyOf(host) ?: return emptyList()
+        val now = System.currentTimeMillis()
         val hit = cache[host]
-        if (hit != null && System.currentTimeMillis() - hit.at < hit.ttlMs) return hit.ips
+        if (hit != null) {
+            val age = now - hit.at
+            if (age < hit.ttlMs) return hit.ips
+            // stale-while-revalidate：刚过期但还在宽限内，先把旧答案给出去（客户端立刻能连），
+            // 同时把域名记进待补刷集合，由后台只补刷这几个域名。
+            // 这样"过期那一刻"不用走满 900ms 预算，也不会为了一个域名重探一整套预热域名。
+            if (age < hit.ttlMs + GRACE_MS) {
+                staleHosts.add(host)
+                return hit.ips
+            }
+        }
+        // 刚判过死刑的域名：直接给空（上层会原样转发上游 DNS），不再重探。
+        if (isNegative(host, now)) return emptyList()
 
         val lock = locks.getOrPut(host) { Mutex() }
         return lock.withLock {
             val again = cache[host]
-            if (again != null && System.currentTimeMillis() - again.at < again.ttlMs) {
-                again.ips
-            } else {
-                compute(host, family)
+            val againNow = System.currentTimeMillis()
+            if (again != null && againNow - again.at < again.ttlMs) return@withLock again.ips
+            if (again != null && againNow - again.at < again.ttlMs + GRACE_MS) {
+                staleHosts.add(host)
+                return@withLock again.ips
             }
+            if (isNegative(host, againNow)) return@withLock emptyList()
+            compute(host, family)
         }
     }
 
@@ -128,8 +156,24 @@ class Accelerator(private val log: (String) -> Unit) {
         join(pool.snapshot(family), SOURCE_QUOTA)
         cache[host]?.ips?.let { join(it, 4) }
 
-        val usable = candidates.filter { !isBlacklisted(host, it) }.take(MAX_CANDIDATES)
+        val usable = candidates.filter { !isBlacklisted(host, it) }.take(Profiles.maxCandidates)
         val results = probeAll(host, usable, family)
+
+        // 跨族借用：某一族候选为空、或一个都没坐实时，从别的族的地址池里借几个来按本族规则探。
+        // Fastly / Cloudflare 这些边缘是 anycast + SNI 路由，同一个边缘 IP 往往同时服务多个族；
+        // 截图里 raw [0/0]、objects [1/4 确认 0] 就是"这一族没有可用候选"造成的。
+        // 只走失败路径、只借 4 个、每条只做 2KB 指纹（不测速），成功域名一分钱不多花。
+        var borrowed = 0
+        // 只对本族"有内容指纹、能坐实"的族按未坐实触发；
+        // RAW / ASSETS / PAGES 只验 TLS + 证书 SAN，永远不会有 verified，对它们借用等于白花流量。
+        val canConfirm = family.rule?.needles?.isNotEmpty() == true
+        if (usable.isEmpty() || (canConfirm && results.none { it.verified })) {
+            val extra = borrowIPs(family).filter { !isBlacklisted(host, it) }.take(Profiles.borrowMax)
+            if (extra.isNotEmpty()) {
+                borrowed = extra.size
+                results.addAll(probeAll(host, extra, family))
+            }
+        }
 
         // 握手快 ≠ 下载快：跨洲低 RTT 的边缘可能是拥挤的小水管，反过来也成立。
         // 所以对握手最快的几个候选再跑一轮定量下载，用实测吞吐重排。
@@ -145,6 +189,9 @@ class Accelerator(private val log: (String) -> Unit) {
                 .thenByDescending { it.rateKbps }
                 .thenBy { it.scoreMs },
         ).map { it.ip }
+            // 前两条不能落在同一个 /24：同机房的同一段地址会一起挂（同一条链路、同一个机架出口），
+            // 客户端把两条都拿去试也只是把失败重复一遍。重排是零流量的。
+            .let { reorderDiverse(it) }
 
         // 回退顺序：探测坐实的结果 > 系统上游答案 > 未测速的 DoH 结果。
         // 一个候选都没坐实（比如 Fastly 域名内容指纹全不中）时，系统上游给的地址比
@@ -159,16 +206,21 @@ class Accelerator(private val log: (String) -> Unit) {
             cache[host] = Entry(
                 ips = chosen,
                 at = System.currentTimeMillis(),
-                ttlMs = if (results.isEmpty()) RETRY_TTL_MS else TTL_MS,
+                ttlMs = if (results.isEmpty()) RETRY_TTL_MS else Profiles.ttlMs,
             )
             val confirmed = results.count { it.verified }
             val best = results.maxOfOrNull { it.rateKbps } ?: 0
             val rateText = if (best > 0) "最快 $best kbps" else "未测速"
+            val confirmText = if (canConfirm) "内容确认 $confirmed" else "仅验 TLS+证书"
             val src = if (!hasVerified) "，多源兜底" else ""
-            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size}/${usable.size} 可用，内容确认 $confirmed，$rateText$src]")
+            val borrowText = if (borrowed > 0) "，借用 $borrowed" else ""
+            negatives.remove(host)
+            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size}/${usable.size} 可用，$confirmText，$rateText$src$borrowText]")
             log("  $host 来源：DoH ${fromDoh.size} / 系统 ${fromSystem.size} / 公共 ${fromPublic.size} / 池 ${pool.snapshot(family).size}")
         } else {
-            log("$host 无可用候选（DoH ${fromDoh.size} / 上游 ${fromSystem.size} / 池 ${pool.snapshot(family).size}）")
+            // 记负缓存：10 秒内同类查询直接走"回退上游"，不再重探这一轮。
+            negatives[host] = System.currentTimeMillis()
+            log("$host 无可用候选（DoH ${fromDoh.size} / 上游 ${fromSystem.size} / 池 ${pool.snapshot(family).size}），${Profiles.negativeMs / 1000} 秒内不重探，直接走上游")
         }
         return chosen
     }
@@ -180,11 +232,11 @@ class Accelerator(private val log: (String) -> Unit) {
     private suspend fun measureRate(host: String, results: MutableList<Prober.Result>, family: Family) =
         coroutineScope {
             if (results.size < 2) return@coroutineScope  // 只有一个候选时排序没有意义，省掉这一轮流量
-            val top = results.sortedBy { it.scoreMs }.take(RATE_CANDIDATES)
+            val top = results.sortedBy { it.scoreMs }.take(Profiles.rateCandidates)
             top.map { old ->
                 async(Dispatchers.IO) {
                     sem.withPermit {
-                        val again = prober.probeRate(host, old.ip, family, RATE_PROBE_BYTES)
+                        val again = prober.probeRate(host, old.ip, family, rateBytesFor(old))
                         if (again != null && (again.verified || !old.verified)) {
                             val idx = results.indexOfFirst { it === old }
                             if (idx >= 0) results[idx] = again
@@ -212,7 +264,19 @@ class Accelerator(private val log: (String) -> Unit) {
     /** 服务侧循环调用：同步 meta（内部 6 小时节流）+ 强制刷新预热域名。 */
     suspend fun refreshWarm() {
         meta.sync(pool)
-        for (h in Domains.warmHosts) {
+        for (h in Profiles.warmHosts) {
+            cache.remove(h)
+            runCatching { resolve(h) }
+        }
+    }
+
+    /**
+     * 只补刷指定域名（stale-while-revalidate 的后台那半）。
+     * 不跑 [refreshWarm] 那一整套：过期的是这一个域名，没必要为它重探六个域名。
+     */
+    suspend fun refreshHosts(hosts: List<String>) {
+        if (hosts.isEmpty()) return
+        for (h in hosts) {
             cache.remove(h)
             runCatching { resolve(h) }
         }
@@ -222,6 +286,8 @@ class Accelerator(private val log: (String) -> Unit) {
     fun onNetworkChanged() {
         cache.clear()
         blacklist.clear()
+        negatives.clear()
+        staleHosts.clear()
         log("网络变更，清空 IP 缓存与假边缘拉黑表")
     }
 
@@ -230,6 +296,68 @@ class Accelerator(private val log: (String) -> Unit) {
     }
 
     fun cacheSize(): Int = cache.size
+
+    /**
+     * 测速该读多少字节：按探测阶段（2KB 指纹）实测出来的速率分档。
+     *
+     * 32KB 是给"值得区分快慢"的链路用的。慢链路上 32KB 要读好几秒、还大概率超时，
+     * 测出来的是"超时"而不是"慢"，等于白花 32KB；这类链路给 8KB 就足够排出先后。
+     * 这一档是净省流量：慢网省 3/4，中速省一半，只有真快的链路才照旧读 32KB。
+     */
+    private fun rateBytesFor(r: Prober.Result): Int = when {
+        r.rateKbps <= 0 -> 16 * 1024
+        r.rateKbps < 150 -> 8 * 1024
+        r.rateKbps < 800 -> 16 * 1024
+        else -> Profiles.rateProbeBytes
+    }
+
+    /** 按 /24 把前两条错开；后面的顺序原样保留。 */
+    private fun reorderDiverse(ips: List<String>): List<String> {
+        if (ips.size < 2) return ips
+        val out = ArrayList<String>(ips.size)
+        out.add(ips[0])
+        val first24 = subnet24(ips[0])
+        val second = ips.firstOrNull { subnet24(it) != first24 }
+        if (second != null) out.add(second)
+        for (ip in ips) if (!out.contains(ip)) out.add(ip)
+        return out
+    }
+
+    private fun subnet24(ip: String): String {
+        val i = ip.lastIndexOf('.')
+        return if (i > 0) ip.substring(0, i) else ip
+    }
+
+    /**
+     * 从"其它族"的地址池里借候选：本族没有可用地址时，同一个边缘往往还能服务别的族。
+     * 只借已进池的地址（都是别的族探通过的），且不借本族的，避免借出重复。
+     */
+    private fun borrowIPs(family: Family): List<String> {
+        val out = LinkedHashSet<String>()
+        for (f in Family.entries) {
+            if (f == family) continue
+            out.addAll(pool.snapshot(f))
+            if (out.size >= Profiles.borrowMax) break
+        }
+        return out.take(Profiles.borrowMax)
+    }
+
+    /** 后台补刷集合：服务循环取走后只刷这些域名，不跑一整套预热域名。 */
+    fun consumeStaleHosts(): List<String> {
+        if (staleHosts.isEmpty()) return emptyList()
+        val out = staleHosts.toList()
+        staleHosts.clear()
+        return out
+    }
+
+    private fun isNegative(host: String, now: Long): Boolean {
+        val at = negatives[host] ?: return false
+        if (now - at >= Profiles.negativeMs) {
+            negatives.remove(host)
+            return false
+        }
+        return true
+    }
 
     private fun isBlacklisted(host: String, ip: String): Boolean {
         val until = blacklist[key(host, ip)] ?: return false
@@ -244,18 +372,14 @@ class Accelerator(private val log: (String) -> Unit) {
 
     companion object {
         private const val PROBE_PARALLEL = 12
-        private const val MAX_CANDIDATES = 24
         /** 单个候选来源最多贡献几条地址，保证多源都有机会进入探测。 */
         private const val SOURCE_QUOTA = 8
-        private const val TTL_MS = 60_000L
-        private const val RETRY_TTL_MS = 30_000L
+        /** 过期宽限：过期后这么久内仍用旧答案应答，同时后台补刷。 */
+        private const val GRACE_MS = 60_000L
+
+        private const val RETRY_TTL_MS = 10_000L
+
         private const val BLACKLIST_MS = 15L * 60 * 1000
-
-        /** 定量测速只对握手最快的这几个做：并发测速会互相抢带宽，全体一起测等于测"分配后的份额"。 */
-        private const val RATE_CANDIDATES = 4
-
-        /** 测速字节数：32KB 足够跨过 TCP 慢启动，再大就成了替用户预下载。 */
-        private const val RATE_PROBE_BYTES = 32 * 1024
 
         /** 测速轮的独立预算，不受 DNS 应答预算约束。 */
         private const val RATE_BUDGET_MS = 2500L
