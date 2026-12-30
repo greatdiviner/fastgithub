@@ -33,13 +33,11 @@ class NetMonitor(context: Context, private val onChange: () -> Unit) {
         }
         callback = cb
         runCatching { cm?.registerDefaultNetworkCallback(cb) }
+        NetworkKind.refresh(cm)
     }
 
-    /**
-     * 一次换网会连发 available / caps / links 多个回调，直接处理等于把同一批 IP 重测好几遍。
-     * 两级收敛：先按 (事件类型, 网络) 指纹去重，再留一个短防抖窗口合并成一次。
-     */
     private fun schedule(network: Network, why: String) {
+        NetworkKind.refresh(cm)
         val key = why + "@" + network
         if (key == lastKey) return
         lastKey = key

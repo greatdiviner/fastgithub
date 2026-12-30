@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
+import com.fastgithub.android.core.TrafficMeter
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -32,25 +33,38 @@ class DohClient {
         "https://doh.360.cn/dns-query",
     )
 
+    private companion object {
+        /** TLS 上的 HTTP 请求行与各头部，实际约 300~400 字节。 */
+        const val DOH_REQ_OVERHEAD = 360
+    }
+
     suspend fun query(name: String, qtype: Int = DnsCodec.TYPE_A): List<String> =
         withContext(Dispatchers.IO) {
             val body = DnsCodec.buildDohQuery(name, qtype)
             endpoints.shuffled().map { ep ->
                 async {
-                    runCatching {
-                        val req = Request.Builder()
-                            .url(ep)
-                            .header("accept", "application/dns-message")
-                            .post(body.toRequestBody(media))
-                            .build()
-                        client.newCall(req).execute().use { resp ->
-                            if (!resp.isSuccessful) emptyList()
-                            else {
-                                val bytes = resp.body?.bytes()
-                                if (bytes == null) emptyList() else DnsCodec.parseAAnswers(bytes)
+                    // 请求头（请求行 + accept/host/长度等）与 POST 报文都是真实流量，先按估算记账；
+                    // 真正的应答大小等读回来再补，失败也要记——请求已经发出去了。
+                    var received = 0
+                    try {
+                        runCatching {
+                            val req = Request.Builder()
+                                .url(ep)
+                                .header("accept", "application/dns-message")
+                                .post(body.toRequestBody(media))
+                                .build()
+                            client.newCall(req).execute().use { resp ->
+                                if (!resp.isSuccessful) emptyList()
+                                else {
+                                    val bytes = resp.body?.bytes()
+                                    received = bytes?.size ?: 0
+                                    if (bytes == null) emptyList() else DnsCodec.parseAAnswers(bytes)
+                                }
                             }
-                        }
-                    }.getOrElse { emptyList() }
+                        }.getOrElse { emptyList() }
+                    } finally {
+                        TrafficMeter.add((DOH_REQ_OVERHEAD + body.size + received).toLong())
+                    }
                 }
             }.awaitAll().flatten().distinct()
         }

@@ -12,10 +12,11 @@ package com.fastgithub.android.core
  */
 object WarmScheduler {
 
-    /** 视为"正在使用"的窗口：最近 3 分钟内有真实查询，就维持 60 秒一轮。 */
+    /** 视为"正在使用"的窗口：最近 3 分钟内有真实查询，就维持活跃档间隔。 */
     const val ACTIVE_WINDOW_MS = 3 * 60_000L
 
-    const val ACTIVE_INTERVAL_MS = 60_000L
+    /** 活跃期间隔：标准档 60 秒，省流量档 5 分钟（见 [Profiles.activeIntervalMs]）。 */
+    val ACTIVE_INTERVAL_MS: Long get() = Profiles.activeIntervalMs
     const val SHORT_IDLE_INTERVAL_MS = 5 * 60_000L
     const val LONG_IDLE_INTERVAL_MS = 30 * 60_000L
     const val DEEP_IDLE_INTERVAL_MS = 2 * 60 * 60_000L
@@ -30,7 +31,8 @@ object WarmScheduler {
 
     /** 间隔的人话说明，日志用。 */
     fun describe(intervalMs: Long): String = when (intervalMs) {
-        ACTIVE_INTERVAL_MS -> "60 秒"
+        in 0 until 60_000L -> "${intervalMs / 1000} 秒"
+        ACTIVE_INTERVAL_MS -> "${intervalMs / 60_000L} 分钟"
         SHORT_IDLE_INTERVAL_MS -> "5 分钟"
         LONG_IDLE_INTERVAL_MS -> "30 分钟"
         else -> "2 小时"
