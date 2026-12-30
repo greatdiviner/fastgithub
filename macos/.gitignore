@@ -1,9 +1,10 @@
-# 下列目录是从 ../linux 同步来的平台无关代码，不入库（唯一真相源是 linux/）。
+# 构建产物
+dist/
+
+# core / server / webui 是从 ../linux 同步来的平台无关代码，不入库（唯一真相源是 linux/）。
 # 提交前跑 ./sync-core.sh 就能重建它们；build.sh 会自动调用。
+# internal/selftest 反过来是入库的：两端要验证的接管语义不同（Linux 改
+# resolv.conf、macOS 写 /etc/resolver），所以自检各维护一份。
 internal/core/
 internal/server/
 internal/webui/
-internal/selftest/selftest.go
-
-# 构建产物
-dist/
