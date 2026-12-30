@@ -117,6 +117,11 @@ func (p *Prober) probeWith(ctx context.Context, host string, ip net.IP, fam Fami
 	return p.probeConn(ctx, host, ip, fam, conn, tcpMs, rateBytes)
 }
 
+// tlsHandshakeBytes 是一次 TLS 握手的链路字节（本机实测 1.87–1.97KB：
+// 客户端 hello 约 0.6KB、证书链回包约 1.4KB），取 2KB。这段以前完全没计入统计，
+// 界面数字因此比真实链路少约 20%。
+const tlsHandshakeBytes = 2048
+
 // dialIP 只做 TCP 建连（零应用层字节），把耗时与连接交回给调用方。
 // 两阶段探测里先对全部候选建连、按建连耗时挑出测速对象，再把这条连接
 // 直接交给 probeConn 继续 TLS —— 测速与校验共用同一条连接，不再重开一次握手。
@@ -152,6 +157,8 @@ func (p *Prober) probeConn(ctx context.Context, host string, ip net.IP, fam Fami
 		return nil
 	}
 	tlsMs := time.Since(t1).Milliseconds()
+	// 握手本身的字节也算探测开销：只做 TLS 校验的族（RAW/ASSETS/PAGES）就靠这一笔入账。
+	Traffic.Add(tlsHandshakeBytes)
 
 	res := &Result{
 		IP:      ip,
