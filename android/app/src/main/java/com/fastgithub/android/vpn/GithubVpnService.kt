@@ -58,6 +58,9 @@ class GithubVpnService : VpnService() {
         TrafficMeter.init(this)
         HealthStats.init(this)
         accelerator = Accelerator { AppState.log(it) }
+        // 上次坐实的可用池落盘：重启即秒开、省掉一轮冷启动探测（换网/停止服务会自动清）
+        accelerator.setPoolCachePath(java.io.File(filesDir, "pool-cache.json").absolutePath)
+        accelerator.setMetaEtagFile(java.io.File(filesDir, "meta-etag.txt"))
         upstream = UpstreamDns(this)
     }
 
@@ -238,7 +241,7 @@ class GithubVpnService : VpnService() {
             return DnsCodec.buildResponse(q, emptyList(), ttl = TTL_SEC)
         }
 
-        val ips = runBlocking { accelerator.resolveWithin(host, DNS_BUDGET_MS) }
+        val ips = runBlocking { accelerator.resolveWithin(host, accelerator.budgetFor(DNS_BUDGET_MS)) }
         if (ips.isEmpty()) {
             AppState.log("$host 暂无可用 IP，回退上游")
             return upstream.forward(query)
@@ -298,10 +301,10 @@ class GithubVpnService : VpnService() {
         private const val MTU = 1500
         private const val TTL_SEC = 60
         /**
-         * 一次应答给几条 A 记录：4 条（按 /24 错开）。
+         * 一次应答给几条 A 记录：6 条，全部按 /24 分组轮转错开（1.0.19）。
          * 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
          */
-        private const val MAX_ANSWERS = 4
+        private const val MAX_ANSWERS = 6
         private const val DNS_BUDGET_MS = 900L
 
         fun start(ctx: Context) {

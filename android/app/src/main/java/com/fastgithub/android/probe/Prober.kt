@@ -14,7 +14,7 @@ import javax.net.ssl.SSLSocket
  * 单 IP 可用性与速度探测：TCP 连接 → TLS 握手（带正确 SNI）→ 族级 HTTP 校验（含响应体内容校验）。
  *
  * 为什么只到状态行还不够：200 只说明"对面愿意按 HTTP 应答"。假边缘、半死的 CDN 节点、
- * 被中间设备劫持的连接都能先给一个漂亮的状态行再断流。所以最后一步会真的把首页前 2KB
+ * 被中间设备劫持的连接都能先给一个漂亮的状态行再断流。所以最后一步会真的把首页前 1KB
  * （或 API 的一小段 JSON）读下来核对内容指纹，只有指纹命中才算"这个 IP 现在确实能替我下载东西"。
  */
 class Prober {
@@ -30,49 +30,57 @@ class Prober {
          */
         val verified: Boolean = false,
         /**
-         * 实测下载速率（kbps），0 表示只做了握手 + 2KB 校验、没测。
+         * 实测下载速率（kbps），0 表示只做了握手 + 1KB 校验、没测。
          * 单位换算：bytes * 8 / ms 就是 kbps（1 bit/ms = 1 kbps）。
          */
         val rateKbps: Int = 0,
+        /** 最近一次坐实（指纹命中 / 无指纹族的 TLS+SAN 通过）的时刻（毫秒）；轮换复验靠它判断还能信多久。 */
+        val verifiedAt: Long = 0L,
+        /** 最近一次定量测速的时刻（毫秒）；TTL 内不再重复下载测速。 */
+        val rateAt: Long = 0L,
     ) {
         val scoreMs: Int get() = tcpMs + tlsMs
     }
 
-    fun probe(
-        host: String,
-        ip: String,
-        family: Family,
-    ): Result? = probeWith(host, ip, family, rateBytes = 0)
+    /** 一次已经建好的 TCP 连接（零应用层字节）+ 建连耗时。 */
+    class Dialed(val ip: String, val socket: Socket, val tcpMs: Int)
 
     /**
-     * 定量下载测速：读最多 [rateBytes] 字节，用实测吞吐算 [Result.rateKbps]。
-     *
-     * 为什么必须单独一轮：2KB 跨不过 TCP 慢启动，读出来的"速率"只是 RTT 的代理，
-     * 不能当带宽用；真要分出谁下得快，必须多读一些。
+     * 第一段：只做 TCP 建连，把连接与耗时交回调用方。
+     * 两阶段探测先对全部候选建连、按耗时挑出测速对象，再把这条连接直接交给 [probeConn]
+     * 继续 TLS —— 测速与校验共用同一条连接，不再重开一次握手。
      */
-    fun probeRate(
-        host: String,
-        ip: String,
-        family: Family,
-        rateBytes: Int,
-    ): Result? = probeWith(host, ip, family, rateBytes)
-
-    private fun probeWith(
-        host: String,
-        ip: String,
-        family: Family,
-        rateBytes: Int,
-        connectTimeoutMs: Int = 2000,
-        readTimeoutMs: Int = 2500,
-    ): Result? {
+    fun dial(ip: String, connectTimeoutMs: Int = CONNECT_TIMEOUT_MS): Dialed? {
         var raw: Socket? = null
-        var ssl: SSLSocket? = null
         try {
             val t0 = System.nanoTime()
             raw = Socket()
             raw.tcpNoDelay = true
             raw.connect(InetSocketAddress(ip, 443), connectTimeoutMs)
             val tcpMs = ((System.nanoTime() - t0) / 1_000_000L).toInt()
+            return Dialed(ip, raw, tcpMs)
+        } catch (_: Exception) {
+            runCatching { raw?.close() }
+            return null
+        }
+    }
+
+    /**
+     * 第二段：在调用方已建好的 TCP 连接上继续 TLS(SNI=host) + 族级 HTTP 校验。
+     * [rateBytes] > 0 时这一次读取同时充当定量测速（不再另开连接、不再重复下载）。
+     * 连接由本函数负责关闭。
+     */
+    fun probeConn(
+        host: String,
+        ip: String,
+        family: Family,
+        raw: Socket,
+        tcpMs: Int,
+        rateBytes: Int,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+    ): Result? {
+        var ssl: SSLSocket? = null
+        try {
             raw.soTimeout = readTimeoutMs
 
             val ctx = SSLContext.getInstance("TLS")
@@ -94,6 +102,7 @@ class Prober {
             var code: Int? = null
             var verified = false
             var rateKbps = 0
+            var rateAt = 0L
             val rule: HttpRule? = family.rule
             if (rule != null) {
                 val cap = if (rateBytes > 0) rateBytes else BODY_CAP
@@ -113,9 +122,17 @@ class Prober {
                 // code == null 表示没读到状态行（超时/对端不支持 HTTP）→ 降级为 TLS 可用
                 if (probe.bytes > 0 && probe.ms > 0) {
                     rateKbps = (probe.bytes.toLong() * 8 / probe.ms).toInt()
+                    if (rateBytes > 0) rateAt = System.currentTimeMillis()
                 }
             }
-            return Result(ip, tcpMs, tlsMs, code, verified, rateKbps)
+            val now = System.currentTimeMillis()
+            val verifiedAt = when {
+                verified -> now
+                // 无 HTTP 校验的族：TLS + 证书 SAN 通过即"可信"，没有内容指纹可比。
+                rule == null && code == null -> now
+                else -> 0L
+            }
+            return Result(ip, tcpMs, tlsMs, code, verified, rateKbps, verifiedAt, rateAt)
         } catch (_: Exception) {
             return null
         } finally {
@@ -124,20 +141,45 @@ class Prober {
             } catch (_: Exception) {
             }
             try {
-                raw?.close()
+                raw.close()
             } catch (_: Exception) {
             }
         }
+    }
+
+    fun probe(
+        host: String,
+        ip: String,
+        family: Family,
+    ): Result? {
+        val d = dial(ip) ?: return null
+        return probeConn(host, ip, family, d.socket, d.tcpMs, rateBytes = 0)
+    }
+
+    /**
+     * 定量下载测速：读最多 [rateBytes] 字节，用实测吞吐算 [Result.rateKbps]。
+     *
+     * 为什么必须单独一轮：2KB 跨不过 TCP 慢启动，读出来的"速率"只是 RTT 的代理，
+     * 不能当带宽用；真要分出谁下得快，必须多读一些。
+     */
+    fun probeRate(
+        host: String,
+        ip: String,
+        family: Family,
+        rateBytes: Int,
+    ): Result? {
+        val d = dial(ip) ?: return null
+        return probeConn(host, ip, family, d.socket, d.tcpMs, rateBytes)
     }
 
     /** head 是前 [BODY_CAP] 字节（够核对指纹）；bytes/ms 是这一轮真实读到的量与耗时。 */
     private data class HttpProbe(val code: Int?, val head: ByteArray?, val bytes: Int, val ms: Long)
 
     /**
-     * 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 [BODY_CAP] 字节。
+     * 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 [capBytes] 字节。
      *
      * 反封锁：请求头是完整桌面 Chrome 头，Accept-Encoding 固定 identity（要能核对明文），
-     * 首页带 Range 只取 2KB，不发送 Cookie / Referer，一个 IP 一次探测只发一个请求。
+     * 首页带 Range 只取 1KB，不发送 Cookie / Referer，一个 IP 一次探测只发一个请求。
      *
      * 流量：函数内自己记"这一轮真实收发多少字节"，任何早退（读不到状态行、状态码不对、
      * 指纹不需要）都照样记账——请求已经上线了，流量就是花掉了，不能因为探测失败就不算。
@@ -271,8 +313,11 @@ class Prober {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         const val ACCEPT_LANGUAGE = "zh-CN,zh;q=0.9,en;q=0.8"
 
-        /** 首页只取前 2KB：够核对 DOCTYPE，又不会变成"下载整个首页"。 */
-        const val BODY_CAP = 2048
+        /** 首页只取前 1KB：指纹都在响应体最开头（<!DOCTYPE / <html / \"resources\"），够核对又省一半正文。 */
+        const val BODY_CAP = 1024
+
+        const val CONNECT_TIMEOUT_MS = 2000
+        const val READ_TIMEOUT_MS = 2500
 
         /** 读 body 的独立小预算：读不到就降级，不让它拖垮整次探测。 */
         const val BODY_READ_MS = 400
