@@ -161,10 +161,8 @@ module 路径与品牌串。要改算法：改 `linux/` → 跑 `macos/sync-core
 - **崩溃残留**：`kill -9` 后 resolver 文件仍在，GitHub 系域名解析会失败（其它域名
   不受影响）。下次启动自愈，或 `sudo fastgithub restore`。这是"只接管、不做代理"
   架构下无法消除的窗口，但影响面已从天级压到"几个域名"。
-- **IPv6 通道已接入（1.0.12），但只在 Go 两端生效**：加速域名的 AAAA 会按需探测、
-  只回实测坐实的地址（≤2 条），一条不成就 NODATA。Android（Kotlin）/ Windows（C#）
-  仍一律 NODATA —— 等价于"该族不可用"，客户端按 RFC 8305 直接退回 IPv4，
-  行为与旧版一致、无流量增长，待下一轮补齐。
+- **IPv6 通道四端均已接入（Android 1.0.21 / Windows 1.0.14 / Linux 1.0.13 / macOS 1.0.14）**：加速域名的 AAAA 会按需探测、
+  只回实测坐实的地址（≤2 条），一条不成就 NODATA。
   **为什么不凑数**：随手填满 AAAA 会让 Happy Eyeballs 掉进 v6 失败分支，反而比不给更慢。
 - **本仓库的产物是在 Linux 上交叉编译的**（`CGO_ENABLED=0`，纯 Go）。构建与 12 项
   离线自检都已通过，但**没有在真机 macOS 上跑过**：`launchctl bootstrap`、
@@ -183,6 +181,22 @@ module 路径与品牌串。要改算法：改 `linux/` → 跑 `macos/sync-core
 
 ---
 
-## 轮换复验与降流量（1.0.13）
+## 轮换复验与降流量（macOS 1.0.13）
 
 与 Linux 1.0.12 同一实现、同一参数表（core 由 `sync-core.sh` 同步）：轮换复验账本、两阶段探测（测速复用同一条连接）、测速平滑与首选迟滞、`pool-cache.json` 落盘、自适应 DNS 预算、`/meta` 的 `If-None-Match`、1KB 指纹读取、6 条 /24 轮转应答。详见 `../linux/DESIGN.md`。
+
+## 流量核算与稳态降频（macOS 1.0.14）
+
+四端同一口径，分两半：先把账算准，再把频率降下来。
+
+**A. 统计口径补齐（零行为变化）**：`Prober` 在 TLS 握手成功后记入 2KB（实测 1.87–1.97KB：客户端 hello 0.6KB + 证书链 1.4KB）。过去只记 HTTP 请求与响应，只做 TLS+SAN 校验的族（RAW / ASSETS / PAGES / HEAD 类）等于完全不计字节，界面数字比链路少约 20%。
+
+**B1. 只验 TLS 的族复验周期 ×2**：`ProfileConfirmTTLFor(hasHTTPRule)` / `Profiles.ConfirmTtlFor(hasHttpRule)`，有指纹族 5/8 分钟不变，只验 TLS 的族放宽到 10/16 分钟——这类族没有内容指纹可比，结论衰减慢。
+
+**B2. 冷启动分批**：`ColdStartBatch`（标准 8 / 省流量 4）/ `ProfileColdStartBatch()` / `Profiles.ColdStartBatch`，坐实不足 6 条才补第二批，最多补两波。
+
+**B3. 稳态自适应降频**：`HealthStats` / `HealthMeter` 增加"连续健康轮次"（首选坐实才 +1，任何失败清零），`WarmScheduler` / `WarmInterval` 在 ≥3 轮后把活跃期间隔 ×2（60→120 秒、300→600 秒）。
+
+**B4. 强制省流量**：`Profiles.ForceLean` / `ProfileLean` 钉住开关，网络监听判成不限量时不切回标准档，并打日志说明原因。
+
+界面入口：`--force-lean` 参数。
