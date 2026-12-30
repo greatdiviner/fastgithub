@@ -147,15 +147,20 @@ class GithubVpnService : VpnService() {
             s.launch {
                 accelerator.syncMeta(force = true)
                 var nextWarmAt = 0L
-                var lastLoggedInterval = -1L
+                var lastPaceKey = ""
                 while (isActive) {
                     val now = System.currentTimeMillis()
                     val idle = accelerator.idleMs(now)
-                    val interval = WarmScheduler.intervalMs(idle)
-                    if (interval != lastLoggedInterval) {
-                        lastLoggedInterval = interval
+                    val throttled = accelerator.isThrottled()
+                    // 只在"档位/节奏/限流状态"真的变了时打一条：抖动每次都不一样，不能拿它当键
+                    val paceKey = if (throttled) "throttled" else "normal"
+                    val interval = WarmScheduler.intervalMs(idle, throttled)
+                    if (paceKey != lastPaceKey) {
+                        lastPaceKey = paceKey
                         AppState.log(if (idle < WarmScheduler.ACTIVE_WINDOW_MS)
                             "预热节奏：${WarmScheduler.describe(interval)}一轮（检测到 GitHub 请求，mode=${com.fastgithub.android.core.Profiles.modeKey}）"
+                        else if (throttled)
+                            "预热节奏：${WarmScheduler.describe(interval)}一轮（被限流，压力降到最低，mode=${com.fastgithub.android.core.Profiles.modeKey}）"
                         else
                             "空闲 ${idle / 60_000} 分钟，预热间隔放宽到 ${WarmScheduler.describe(interval)}（mode=${com.fastgithub.android.core.Profiles.modeKey}）")
                     }

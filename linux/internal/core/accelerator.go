@@ -52,6 +52,25 @@ type Accelerator struct {
 	// 成功探测的握手时延 EWMA（毫秒），给自适应 DNS 预算用。
 	latMu   sync.Mutex
 	latEWMA float64
+
+	// 探测压力闸：对端在对我们说"太频繁了"（429/403/503/风控页）时的全局退避。
+	// 同一个出口 IP 上一轮探测会连打十几个握手，共享出口（公司/校园/大 NAT 的 WiFi）
+	// 上很容易撞到 GitHub 的匿名配额；旧逻辑把 403 当"IP 坏了"拉黑 15 分钟、
+	// 还升级成整池补探，于是越探越封，最后只剩被污染的上游答案。
+	thMu       sync.Mutex
+	thUntil    time.Time
+	thHits     int
+	thLoggedAt time.Time
+
+	// rateMemo：IP → (kbps, at)。吞吐是"IP + 出口链路"的属性而不是域名属性，
+	// github.com / api.github.com / codeload 常落同一批边缘 IP，各下一遍 24KB 完全重复。
+	rateMu   sync.Mutex
+	rateMemo map[string]rateMemoEntry
+}
+
+type rateMemoEntry struct {
+	kbps int
+	at   time.Time
 }
 
 // NoteDemand 上层来查加速域名时调用（每次 DNS 查询，不是预热自己）。
@@ -72,6 +91,83 @@ func (a *Accelerator) Idle() time.Duration {
 	a.demandMu.Lock()
 	defer a.demandMu.Unlock()
 	return time.Since(a.lastDemandAt)
+}
+
+// Throttled 是否正处在"被限流"的退避窗口里（预热节奏与探测计划都据此降压力）。
+func (a *Accelerator) Throttled() bool {
+	a.thMu.Lock()
+	defer a.thMu.Unlock()
+	return time.Now().Before(a.thUntil)
+}
+
+// noteThrottle 对端在限流/封禁：指数退避（5→10→20→30 分钟封顶）。
+func (a *Accelerator) noteThrottle() {
+	a.thMu.Lock()
+	a.thHits++
+	level := a.thHits - 1
+	if level > 3 {
+		level = 3
+	}
+	d := throttleBaseMs << uint(level)
+	if d > throttleMaxMs {
+		d = throttleMaxMs
+	}
+	a.thUntil = time.Now().Add(d)
+	a.thMu.Unlock()
+}
+
+// notePressureOK 一轮既没被限流、又坐实了结论：压力正常，逐步恢复全量探测。
+func (a *Accelerator) notePressureOK() {
+	a.thMu.Lock()
+	if a.thHits > 0 {
+		a.thHits--
+	}
+	if a.thHits == 0 {
+		a.thUntil = time.Time{}
+	}
+	a.thMu.Unlock()
+}
+
+// memoRate 取某 IP 的测速结论（TTL 内有效）。
+func (a *Accelerator) memoRate(ip string) (int, time.Time, bool) {
+	a.rateMu.Lock()
+	defer a.rateMu.Unlock()
+	m, ok := a.rateMemo[ip]
+	if !ok {
+		return 0, time.Time{}, false
+	}
+	if time.Since(m.at) >= ProfileRateTTL() {
+		return 0, time.Time{}, false
+	}
+	return m.kbps, m.at, true
+}
+
+func (a *Accelerator) putRate(ip string, kbps int, at time.Time) {
+	a.rateMu.Lock()
+	a.rateMemo[ip] = rateMemoEntry{kbps: kbps, at: at}
+	a.rateMu.Unlock()
+}
+
+// logThrottleState 一个退避窗口只打一条，不在每轮每域名上刷屏。
+func (a *Accelerator) logThrottleState(throttledRound, throttledNow bool) {
+	a.thMu.Lock()
+	hits, until, loggedAt := a.thHits, a.thUntil, a.thLoggedAt
+	if throttledRound && !loggedAt.Equal(until) {
+		a.thLoggedAt = until
+	}
+	if !throttledNow && !loggedAt.IsZero() {
+		a.thLoggedAt = time.Time{}
+	}
+	a.thMu.Unlock()
+	if throttledRound && !loggedAt.Equal(until) {
+		sec := int(time.Until(until).Seconds())
+		if sec < 0 {
+			sec = 0
+		}
+		a.log.Warnf("探测被限流（429/403/503）：对端在掐探测频率（累计 %d 次），已降到最低压力 %ds，期间沿用已坐实结论 mode=%s", hits, sec, ProfileKey())
+	} else if !throttledNow && !loggedAt.IsZero() {
+		a.log.Infof("限流解除：恢复常规探测压力 mode=%s", ProfileKey())
+	}
 }
 
 // ConsumeWarmRequest 取出并清除"需要立刻预热"的标志。
@@ -104,6 +200,11 @@ const (
 	// 探测有结果但一条都没坐实时的短 TTL
 	ttlRetry     = 10 * time.Second
 	blacklistTTL = 15 * time.Minute
+	// 被限流后的第一次退避 5 分钟，之后翻倍，30 分钟封顶。
+	throttleBaseMs = 5 * time.Minute
+	throttleMaxMs  = 30 * time.Minute
+	// 被限流期间冷启动只探 2 个（够验证"是不是真的全封了"，又不继续加压）。
+	coldThrottleBatch = 2
 	// DNS 线程预算：必须显著小于客户端常见的 5s 重试间隔。
 	defaultBudget = 900 * time.Millisecond
 
@@ -131,6 +232,7 @@ func NewAccelerator(log *Logger, bypass *Bypass, pool *IpPool) *Accelerator {
 		probeSem:     make(chan struct{}, probeParallel),
 		confirmed:    make(map[string][]*Result, 16),
 		roundSeq:     make(map[string]int, 16),
+		rateMemo:     make(map[string]rateMemoEntry, 64),
 	}
 }
 
@@ -285,6 +387,9 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 		}
 	}
 
+	// 压力闸：上一次探测被对端限流/封禁时，这一轮只做最小复验，绝不再加压。
+	throttling := a.Throttled()
+
 	canConfirm := len(Rules[fam].Needles) > 0
 	trustedFn := func(r *Result) bool {
 		if r == nil {
@@ -343,21 +448,34 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 	}
 
 	if len(prev) == 0 {
-		// 冷启动：先只探第一批（标准 8 / 省流量 4）。DNS 一次只回 6 条，
+		// 冷启动：先只探第一批（标准 6 / 省流量 4）。DNS 一次只回 6 条，
 		// 探到 6 条坐实就够用；不够再补第二批，剩下的交给后续轮次的探索。
+		// 被限流期间只探 2 条、不测速：只为确认"现在还是不是全被封着"。
 		batch := ProfileColdStartBatch()
+		if throttling {
+			batch = coldThrottleBatch
+		}
 		for i, ip := range usable {
 			if i >= batch {
 				break
 			}
-			addProbe(ip, true)
+			addProbe(ip, !throttling)
 		}
 	} else {
 		// ① 首选
 		if p0 := prev[0]; p0 != nil && p0.IP != nil {
-			needRate := p0.RateKbps == 0 || p0.RateAt.IsZero() || now.Sub(p0.RateAt) > ProfileRateTTL()
+			needRate := !throttling && (p0.RateKbps == 0 || p0.RateAt.IsZero() || now.Sub(p0.RateAt) > ProfileRateTTL())
 			addProbe(p0.IP, needRate)
 		}
+		if throttling {
+			// 被限流：其余已坐实结论全部沿用（不再握手），也不探索新候选、不借用、不整池补探。
+			for _, r := range prev {
+				if r != nil && r.IP != nil && (prev[0] == nil || r != prev[0]) {
+					carried = append(carried, r)
+				}
+			}
+		} else {
+
 		// ② 其余已坐实：按 VerifiedAt 最老的先排
 		others := make([]*Result, 0, len(prev))
 		for _, r := range prev {
@@ -421,6 +539,7 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 			addProbe(ip, true)
 			explored++
 		}
+		}
 	}
 
 	results := a.probeAllRated(ctx, host, probeIPs, fam, rateEligible)
@@ -428,7 +547,15 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 
 	// 冷启动缺额补齐：第一批坐实不足 6 条时再补探第二批（最多补两波），
 	// 而不是一开始就把整池候选全探一遍。
-	if len(prev) == 0 {
+	throttledNow := a.Throttled()
+	throttledRound := false
+	for _, r := range results {
+		if r != nil && r.Throttled {
+			throttledRound = true
+			break
+		}
+	}
+	if len(prev) == 0 && !throttledNow {
 		for wave := 0; wave < 2 && countTrusted(results, trustedFn) < ProfileDiscoverHealthy; wave++ {
 			batch := ProfileColdStartBatch()
 			var next []net.IP
@@ -454,7 +581,7 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 
 	// 本轮一条可信结论都没有（首选挂了 / 轮换全灭 / 冷启动全灭）→ 立即整池补探，
 	// 与原行为一致，失败路径上的流量该花就花。
-	if !anyTrusted(results, trustedFn) {
+	if !anyTrusted(results, trustedFn) && !throttledNow {
 		var rest []net.IP
 		re := map[string]bool{}
 		for _, ip := range usable {
@@ -475,7 +602,7 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 	// Fastly / Cloudflare 边缘是 anycast + SNI 路由，同一边缘 IP 常同时服务多个族；
 	// 只走失败路径、只借 4 个、每条只做 1KB 指纹，成功域名一分钱不多花。
 	borrowed := 0
-	if len(usable) == 0 || (canConfirm && !anyVerified(results)) {
+	if !throttledNow && (len(usable) == 0 || (canConfirm && !anyVerified(results))) {
 		var extra []net.IP
 		for _, ip := range a.borrowIPs(fam) {
 			if a.isBlacklisted(host, ip.String()) {
@@ -563,6 +690,15 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 			seenF[k] = struct{}{}
 			fallback = append(fallback, ip.To4())
 		}
+		if throttledNow && len(prev) > 0 {
+			// 被限流：上一轮已坐实的答案比"刚解析出来的原始答案"可信得多。
+			// 上游解析器在污染网络里给的地址本就是错的，把它排前面正是"WiFi 打不开 GitHub"的直接原因。
+			for _, r := range prev {
+				if r != nil && r.IP != nil {
+					addF(r.IP)
+				}
+			}
+		}
 		for _, lst := range [][]net.IP{fromSys, fromPub, fromDoh} {
 			for _, ip := range lst {
 				addF(ip)
@@ -634,6 +770,10 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 		if canConfirm {
 			confirmText = fmt.Sprintf("内容确认 %d", confirmed)
 		}
+		a.logThrottleState(throttledRound, throttledNow)
+		if !throttledRound && anyTrusted(results, trustedFn) {
+			a.notePressureOK()
+		}
 		a.log.Infof("%s → %s  [%d 可用，本轮测 %d，%s，%s%s] mode=%s", host, joinIPs(chosen, 3), len(results), len(probeIPs), confirmText, rateText, borrowText, ProfileKey())
 	} else {
 		// 记负缓存：10 秒内同类查询直接走上游转发，不再重探这一轮。
@@ -697,8 +837,13 @@ func (a *Accelerator) probeAllRated(ctx context.Context, host string, ips []net.
 			if len(rateSet) >= ProfileRateCandidates() {
 				break
 			}
-			if rateEligible[d.ip.String()] {
-				rateSet[d.ip.String()] = true
+			k := d.ip.String()
+			if rateEligible[k] {
+				// 这个 IP 刚在别的域名上测过速 → 直接沿用，不再重复下一遍 24/16KB
+				if _, _, ok := a.memoRate(k); ok {
+					continue
+				}
+				rateSet[k] = true
 			}
 		}
 	}
@@ -732,8 +877,28 @@ func (a *Accelerator) probeAllRated(ctx context.Context, host string, ips []net.
 		}()
 	}
 	wg.Wait()
+	throttled := 0
 	for _, r := range out {
 		a.noteLatency(r.ScoreMs)
+		if r.Throttled {
+			throttled++
+		}
+		if r.RateKbps > 0 && !r.RateAt.IsZero() {
+			a.putRate(r.IP.String(), r.RateKbps, r.RateAt)
+		}
+	}
+	// 被限流的结果不拉黑（上面只在 r == nil 时拉黑）：这里只记"对端在掐我们"。
+	if throttled > 0 {
+		a.noteThrottle()
+	}
+	for _, r := range out {
+		if r.RateKbps > 0 {
+			continue
+		}
+		if kbps, at, ok := a.memoRate(r.IP.String()); ok {
+			r.RateKbps = kbps
+			r.RateAt = at
+		}
 	}
 	return out
 }
@@ -775,6 +940,15 @@ func (a *Accelerator) OnNetworkChanged() {
 	a.latMu.Lock()
 	a.latEWMA = 0
 	a.latMu.Unlock()
+	// 换了出口 IP，限流压力与测速账本一并重来：新出口可能根本不被限流。
+	a.thMu.Lock()
+	a.thHits = 0
+	a.thUntil = time.Time{}
+	a.thLoggedAt = time.Time{}
+	a.thMu.Unlock()
+	a.rateMu.Lock()
+	a.rateMemo = make(map[string]rateMemoEntry, 64)
+	a.rateMu.Unlock()
 	a.clearPoolCacheFile()
 
 	a.log.Infof("网络变更，清空 %d 个域名缓存与假边缘拉黑表", n)

@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math/rand"
 	"time"
 )
 
@@ -21,17 +22,40 @@ const (
 )
 
 // WarmInterval 按空闲时长给出下一轮预热的间隔：越久没人用，间隔越长。
-func WarmInterval(idle time.Duration) time.Duration {
-	switch {
-	case idle < activeWindow:
-		return ActiveIntervalNow()
-	case idle < 15*time.Minute:
-		return shortIdleInterval
-	case idle < time.Hour:
-		return longIdleInterval
-	default:
-		return deepIdleInterval
+// throttled 为真（对端在限流我们）时间隔拉到 3 倍，封顶 2 小时：
+// 这时候"少探一轮"比"探得准"重要，已坐实结论还能继续用，用户无感。
+func WarmInterval(idle time.Duration, throttled bool) time.Duration {
+	base := func() time.Duration {
+		switch {
+		case idle < activeWindow:
+			return ActiveIntervalNow()
+		case idle < 15*time.Minute:
+			return shortIdleInterval
+		case idle < time.Hour:
+			return longIdleInterval
+		default:
+			return deepIdleInterval
+		}
+	}()
+	if throttled {
+		base *= 3
+		if base > deepIdleInterval {
+			base = deepIdleInterval
+		}
 	}
+	d := Jitter(base)
+	if d > deepIdleInterval {
+		d = deepIdleInterval
+	}
+	return d
+}
+
+// Jitter 给节奏加 ±15% 抖动：探测请求不要永远踩在同一秒。
+// 多设备共享同一个出口（办公室/校园 WiFi）时，锁步探测会叠成一道突发流量，
+// 这类突发最容易被 CDN 判成爬虫。抖动只改"什么时候探"，不改"探多少"。
+func Jitter(d time.Duration) time.Duration {
+	r := 0.85 + rand.Float64()*0.30
+	return time.Duration(float64(d) * r)
 }
 
 // WarmIntervalText 间隔的人话说明，日志用。

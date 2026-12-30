@@ -67,6 +67,31 @@ class Accelerator(private val log: (String) -> Unit) {
     @Volatile
     private var latEwmaMs: Double = 0.0
 
+    /**
+     * 探测压力闸（1.0.25）：对端在对我们说"太频繁了"（429/403/503/风控页）时的全局退避。
+     *
+     * 为什么需要：同一个出口 IP 上，一轮探测会对同一族连打十几个 TLS 握手；
+     * 在共享出口（公司/校园/大 NAT 的 WiFi）上很容易撞到 GitHub 的匿名配额，
+     * 一撞就是整族 403。旧逻辑把 403 当"IP 坏了"拉黑 15 分钟、还会升级成整池补探，
+     * 于是越探越封，最后只剩被污染的上游答案——表现就是"WiFi 打不开、手机流量正常"。
+     */
+    @Volatile
+    private var throttleUntil: Long = 0L
+
+    @Volatile
+    private var throttleHits: Int = 0
+
+    /** 这次退避窗口已经打过日志了没（避免每轮刷屏）。 */
+    @Volatile
+    private var throttleLoggedFor: Long = 0L
+
+    /**
+     * IP → (kbps, at)：实测吞吐是**这个 IP + 这条出口链路**的属性，不是域名属性。
+     * github.com / api.github.com / codeload 常常落在同一批边缘 IP 上，
+     * 每个域名各下一遍 32KB 完全重复。这里跨域名复用，直接省掉一半以上的测速流量。
+     */
+    private val rateMemo = ConcurrentHashMap<String, LongArray>()
+
     /** 可用池落盘路径（由 VPN 服务注入 filesDir/pool-cache.json）。 */
     @Volatile
     private var poolCachePath: String? = null
@@ -93,6 +118,9 @@ class Accelerator(private val log: (String) -> Unit) {
     }
 
     fun idleMs(now: Long = System.currentTimeMillis()): Long = now - lastDemandAt
+
+    /** 是否正处在"被限流"的退避窗口里（预热节奏与探测计划都据此降压力）。 */
+    fun isThrottled(now: Long = System.currentTimeMillis()): Boolean = now < throttleUntil
 
     /** 取出并清除"需要立刻预热"的标志。 */
     fun consumeWarmRequest(): Boolean {
@@ -363,6 +391,8 @@ class Accelerator(private val log: (String) -> Unit) {
     }
 
     private suspend fun compute(host: String, family: Family): List<String> {
+        // 压力闸：上一次探测被对端限流/封禁时，这一轮只做最小复验，绝不再加压。
+        val throttling = System.currentTimeMillis() < throttleUntil
         // 三路候选来源必须并发：DNS 应答预算只有 900ms，串行问完（DoH 4s + 系统 1.2s + 公共 0.9s）
         // 冷启动必然超预算、直接回空；并发后总耗时约等于最慢的那一路。
         val (fromDoh, fromSystem, fromPublic) = coroutineScope {
@@ -428,56 +458,68 @@ class Accelerator(private val log: (String) -> Unit) {
         if (prev.isEmpty()) {
             // 冷启动：先只探第一批（标准 12 / 省流量 6）。DNS 一次只回 6 条，
             // 探到 6 条坐实就够用；不够再补第二批，剩下的交给后续轮次的探索。
-            for (ip in usable.take(Profiles.coldStartBatch)) addProbe(ip, true)
+            // 被限流期间只探 2 条、不测速：只为确认"现在还是不是全被封着"。
+            val batch = if (throttling) COLD_THROTTLE_BATCH else Profiles.coldStartBatch
+            for (ip in usable.take(batch)) addProbe(ip, !throttling)
         } else {
             // ① 首选 IP：每轮当场复验；仅当测速结论为空或过期才重新测速
             val p0 = prev[0]
-            val needRate = p0.rateKbps == 0 || p0.rateAt == 0L || now - p0.rateAt > Profiles.rateTtlMs
+            val needRate = !throttling &&
+                (p0.rateKbps == 0 || p0.rateAt == 0L || now - p0.rateAt > Profiles.rateTtlMs)
             addProbe(p0.ip, needRate)
 
-            // ② 其余已坐实：按 VerifiedAt 最老的先排；过期的必验，超过半衰期且预算内轮换复验，新鲜的直接沿用
-            val others = prev.filter { it !== p0 }.sortedBy { it.verifiedAt }
-            val reverifyBudget = (Profiles.reverifyPerRound - probeIPs.size).coerceAtLeast(0)
-            var reverified = 0
-            var freshCount = 0
-            for (r in others) {
-                if (isBlacklisted(host, r.ip)) continue
-                val age = now - r.verifiedAt
-                val expired = age > confirmTtl
-                val oldEnough = age > confirmTtl / 2
-                if (expired || (oldEnough && reverified < reverifyBudget)) {
-                    val before = probeIPs.size
-                    addProbe(r.ip, false)   // 复验不重新测速：RateKbps 沿用，够用
-                    if (probeIPs.size > before) reverified++
-                    continue
+            if (throttling) {
+                // 被限流：其余已坐实结论全部沿用（不再握手），也不探索新候选、不借用、不整池补探。
+                carried.addAll(prev.filter { it !== p0 })
+            } else {
+                // ② 其余已坐实：按 VerifiedAt 最老的先排；过期的必验，超过半衰期且预算内轮换复验，新鲜的直接沿用
+                val others = prev.filter { it !== p0 }.sortedBy { it.verifiedAt }
+                val reverifyBudget = (Profiles.reverifyPerRound - probeIPs.size).coerceAtLeast(0)
+                var reverified = 0
+                var freshCount = 0
+                for (r in others) {
+                    if (isBlacklisted(host, r.ip)) continue
+                    val age = now - r.verifiedAt
+                    val expired = age > confirmTtl
+                    val oldEnough = age > confirmTtl / 2
+                    if (expired || (oldEnough && reverified < reverifyBudget)) {
+                        val before = probeIPs.size
+                        addProbe(r.ip, false)   // 复验不重新测速：RateKbps 沿用，够用
+                        if (probeIPs.size > before) reverified++
+                        continue
+                    }
+                    carried.add(r)
+                    freshCount++
                 }
-                carried.add(r)
-                freshCount++
-            }
 
-            // ③ 探索没坐实过的新候选：池子不健康时每轮 2 个（省流量档 1 个），健康（≥6 条坐实）时隔轮 1 个
-            val seq = nextRound(host)
-            var budget = Profiles.discoverPerRound
-            if (freshCount + reverified >= Profiles.DISCOVER_HEALTHY) {
-                budget = 1
-                if (seq % 2 == 1) budget = 0
-            }
-            var explored = 0
-            for (ip in usable) {
-                if (explored >= budget || probeIPs.size >= Profiles.maxCandidates) break
-                if (ip in probed || isBlacklisted(host, ip)) continue
-                if (prev.any { it.ip == ip }) continue
-                addProbe(ip, true)
-                explored++
+                // ③ 探索没坐实过的新候选：池子不健康时每轮 2 个（省流量档 1 个），健康（≥6 条坐实）时隔轮 1 个
+                val seq = nextRound(host)
+                var budget = Profiles.discoverPerRound
+                if (freshCount + reverified >= Profiles.DISCOVER_HEALTHY) {
+                    budget = 1
+                    if (seq % 2 == 1) budget = 0
+                }
+                var explored = 0
+                for (ip in usable) {
+                    if (explored >= budget || probeIPs.size >= Profiles.maxCandidates) break
+                    if (ip in probed || isBlacklisted(host, ip)) continue
+                    if (prev.any { it.ip == ip }) continue
+                    addProbe(ip, true)
+                    explored++
+                }
             }
         }
 
         val results = probeAllRated(host, probeIPs, family, rateEligible).toMutableList()
         results.addAll(carried)
 
+        // 本轮探测是否撞上限流（可能是刚刚才撞上的，所以这里重新取一次状态）
+        val throttledNow = System.currentTimeMillis() < throttleUntil
+        val throttledRound = results.any { it.throttled }
+
         // 冷启动缺额补齐：第一批坐实不足 6 条时再补探第二批（最多补两波），
-        // 而不是一开始就把 24 个候选全探一遍。
-        if (prev.isEmpty()) {
+        // 而不是一开始就把 24 个候选全探一遍。撞上限流时绝不补探——补探只会让封禁更久。
+        if (prev.isEmpty() && !throttledNow) {
             var wave = 0
             while (wave < 2 && results.count { trusted(it) } < Profiles.DISCOVER_HEALTHY) {
                 val next = usable.filter { it !in probed && !isBlacklisted(host, it) }
@@ -490,8 +532,8 @@ class Accelerator(private val log: (String) -> Unit) {
         }
 
         // 本轮一条可信结论都没有（首选挂了 / 轮换全灭 / 冷启动全灭）→ 立即整池补探，
-        // 与原行为一致，失败路径上的流量该花就花。
-        if (results.none { trusted(it) }) {
+        // 与原行为一致，失败路径上的流量该花就花。**被限流时除外**：这时候"补探"就是往枪口上撞。
+        if (results.none { trusted(it) } && !throttledNow) {
             val rest = usable.filter { it !in probed && !isBlacklisted(host, it) }
             if (rest.isNotEmpty()) {
                 probed.addAll(rest)
@@ -500,9 +542,9 @@ class Accelerator(private val log: (String) -> Unit) {
         }
 
         // 跨族借用：某一族候选为空、或一个有指纹的族一个都没坐实时，从别的族的地址池里借几个来按本族规则探。
-        // 只走失败路径、只借 2–4 个、不测速，成功域名一分钱不多花。
+        // 只走失败路径、只借 2–4 个、不测速，成功域名一分钱不多花。被限流时不借（同样是在加压）。
         var borrowed = 0
-        if (usable.isEmpty() || (canConfirm && results.none { it.verified })) {
+        if (!throttledNow && (usable.isEmpty() || (canConfirm && results.none { it.verified }))) {
             val extra = borrowIPs(family).filter { !isBlacklisted(host, it) }.take(Profiles.borrowMax)
             if (extra.isNotEmpty()) {
                 borrowed = extra.size
@@ -546,7 +588,27 @@ class Accelerator(private val log: (String) -> Unit) {
         var chosen = diversifyAnswers(results.map { it.ip })
 
         // 回退顺序：探测坐实的结果 > 系统上游答案 > 公共答案 > 未测速的 DoH 结果。
-        if (!hasVerified) chosen = (fromSystem + fromPublic + fromDoh + chosen).distinct()
+        // 被限流时改成：上一轮已坐实的结论 > 探测结果 > 各解析器原始答案。
+        // 理由：被限流不代表网络坏，只代表"别再探了"；而上游解析器在污染网络里给的答案本就是错的，
+        // 把它排到已坐实结论前面，正是"WiFi 下打不开 GitHub"的直接原因。
+        if (!hasVerified) {
+            chosen = if (throttledNow && prev.isNotEmpty()) {
+                (prev.map { it.ip } + chosen + fromSystem + fromPublic + fromDoh).distinct()
+            } else {
+                (fromSystem + fromPublic + fromDoh + chosen).distinct()
+            }
+        }
+
+        // 压力闸日志：一个退避窗口只打一条，不在每轮每域名上刷屏。
+        if (throttledRound && throttleLoggedFor != throttleUntil) {
+            throttleLoggedFor = throttleUntil
+            val sec = ((throttleUntil - System.currentTimeMillis()) / 1000).coerceAtLeast(0)
+            log("探测被限流（429/403/503）：对端在掐探测频率，已降到最低压力 ${sec}s，期间沿用已坐实结论 mode=${Profiles.modeKey}")
+        } else if (!throttledNow && throttleLoggedFor != 0L) {
+            throttleLoggedFor = 0L
+            log("限流解除：恢复常规探测压力 mode=${Profiles.modeKey}")
+        }
+        if (hasTrusted && !throttledRound) notePressureOk()
 
         if (chosen.isNotEmpty()) {
             store(
@@ -604,15 +666,22 @@ class Accelerator(private val log: (String) -> Unit) {
             }
         }.awaitAll().filterNotNull()
 
+        val nowMs = System.currentTimeMillis()
         val rateSet = HashSet<String>()
         if (rateEligible != null && dialed.size >= 2) {
             for (d in dialed.sortedBy { it.tcpMs }) {
                 if (rateSet.size >= Profiles.rateCandidates) break
-                if (d.ip in rateEligible) rateSet.add(d.ip)
+                if (d.ip in rateEligible) {
+                    // 这个 IP 刚在别的域名上测过速（吞吐是 IP+出口的属性，不是域名的属性）→ 直接沿用，
+                    // 不再重复下一遍 24/16KB。github.com / api.github.com / codeload 常落同一批边缘。
+                    val m = rateMemo[d.ip]
+                    if (m != null && nowMs - m[1] < Profiles.rateTtlMs) continue
+                    rateSet.add(d.ip)
+                }
             }
         }
 
-        dialed.map { d ->
+        val out = dialed.map { d ->
             async(Dispatchers.IO) {
                 var r: Prober.Result? = null
                 try {
@@ -632,6 +701,34 @@ class Accelerator(private val log: (String) -> Unit) {
                 r
             }
         }.awaitAll().filterNotNull()
+
+        // 被限流的结果一律不拉黑（上面只在 r == null 时拉黑）：这里只记"对端在掐我们"。
+        if (out.count { it.throttled } > 0) noteThrottle()
+        for (r in out) {
+            if (r.rateKbps > 0 && r.rateAt > 0L) rateMemo[r.ip] = longArrayOf(r.rateKbps.toLong(), r.rateAt)
+        }
+        out.map { r ->
+            if (r.rateKbps > 0) r else {
+                val m = rateMemo[r.ip]
+                if (m != null && System.currentTimeMillis() - m[1] < Profiles.rateTtlMs) {
+                    r.copy(rateKbps = m[0].toInt(), rateAt = m[1])
+                } else r
+            }
+        }
+    }
+
+    /** 对端在限流/封禁：指数退避（5 → 10 → 20 → 30 分钟封顶），期间把探测压力降到最低。 */
+    private fun noteThrottle() {
+        throttleHits += 1
+        val level = (throttleHits - 1).coerceIn(0, 3)
+        throttleUntil = System.currentTimeMillis() +
+            minOf(THROTTLE_BASE_MS shl level, THROTTLE_MAX_MS)
+    }
+
+    /** 一轮探测既没被限流、又坐实了结论：压力正常，逐步恢复全量探测。 */
+    private fun notePressureOk() {
+        if (throttleHits > 0) throttleHits -= 1
+        if (throttleHits == 0) throttleUntil = 0L
     }
 
     /** 服务侧循环调用：同步 meta（内部 6 小时节流）+ 强制刷新预热域名。 */
@@ -665,6 +762,11 @@ class Accelerator(private val log: (String) -> Unit) {
         roundSeq.clear()
         latEwmaMs = 0.0
         clearPoolCacheFile()
+        // 换了出口 IP，压力和限流账本一并重来：新出口可能根本不被限流。
+        throttleHits = 0
+        throttleUntil = 0L
+        throttleLoggedFor = 0L
+        rateMemo.clear()
         // 新网络可能有 v6 出口：熔断与 v6 结论一并作废
         v6Cache.clear()
         synchronized(v6FuseLock) {
@@ -747,6 +849,13 @@ class Accelerator(private val log: (String) -> Unit) {
         private const val RETRY_TTL_MS = 10_000L
 
         private const val BLACKLIST_MS = 15L * 60 * 1000
+
+        /** 被限流后的第一次退避 5 分钟，之后翻倍，30 分钟封顶。 */
+        const val THROTTLE_BASE_MS = 5L * 60 * 1000
+        const val THROTTLE_MAX_MS = 30L * 60 * 1000
+
+        /** 被限流期间冷启动只探 2 个（够验证"是不是真的全封了"，又不继续加压）。 */
+        const val COLD_THROTTLE_BATCH = 2
 
         /** 落盘可用池的过期时间：超过一天视为旧网络结论，不再加载。 */
         private const val POOL_CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000

@@ -60,6 +60,26 @@ public sealed class Accelerator : IDisposable
     private readonly object _latLock = new();
     private double _latEwmaMs;
 
+    // ---- 探测压力闸（1.0.18）----
+    // 对端在对我们说"太频繁了"（429/403/503/风控页）时的全局退避。
+    // 同一个出口 IP 上一轮探测会连打十几个握手，共享出口（公司/校园/大 NAT 的 WiFi）
+    // 上很容易撞到 GitHub 的匿名配额；旧逻辑把 403 当"IP 坏了"拉黑 15 分钟、
+    // 还升级成整池补探，于是越探越封，最后只剩被污染的上游答案。
+    private readonly object _throttleLock = new();
+    private long _throttleUntil;
+    private int _throttleHits;
+    private long _throttleLoggedAt;
+
+    /// <summary>
+    /// IP → (kbps, at)：实测吞吐是"这个 IP + 这条出口链路"的属性，不是域名属性。
+    /// github.com / api.github.com / codeload 常落同一批边缘 IP，各下一遍 24KB 完全重复。
+    /// </summary>
+    private readonly ConcurrentDictionary<string, (int Kbps, long At)> _rateMemo = new(StringComparer.Ordinal);
+
+    private const int ThrottleBaseMs = 5 * 60 * 1000;
+    private const int ThrottleMaxMs = 30 * 60 * 1000;
+    private const int ColdThrottleBatch = 2;
+
     private volatile string _poolCachePath;
     private readonly object _poolCacheLock = new();
 
@@ -102,6 +122,77 @@ public sealed class Accelerator : IDisposable
     }
 
     public long IdleMs => Environment.TickCount64 - Interlocked.Read(ref _lastDemandAt);
+
+    /// <summary>
+    /// 是否正处在"被限流"的退避窗口里（预热节奏与探测计划都据此降压力）。
+    /// </summary>
+    public bool IsThrottled
+    {
+        get
+        {
+            lock (_throttleLock) return Environment.TickCount64 < _throttleUntil;
+        }
+    }
+
+    /// <summary>对端在限流/封禁：指数退避（5 → 10 → 20 → 30 分钟封顶）。</summary>
+    private void NoteThrottle()
+    {
+        lock (_throttleLock)
+        {
+            _throttleHits++;
+            var level = Math.Min(_throttleHits - 1, 3);
+            var ms = Math.Min((long)ThrottleBaseMs << level, ThrottleMaxMs);
+            _throttleUntil = Environment.TickCount64 + ms;
+        }
+    }
+
+    /// <summary>一轮既没被限流、又坐实了结论：压力正常，逐步恢复全量探测。</summary>
+    private void NotePressureOk()
+    {
+        lock (_throttleLock)
+        {
+            if (_throttleHits > 0) _throttleHits--;
+            if (_throttleHits == 0) _throttleUntil = 0;
+        }
+    }
+
+    /// <summary>取某 IP 的测速结论（TTL 内有效）。</summary>
+    private bool TryMemoRate(string ip, out int kbps, out long at)
+    {
+        kbps = 0;
+        at = 0;
+        if (!_rateMemo.TryGetValue(ip, out var m)) return false;
+        if (Environment.TickCount64 - m.At >= Profiles.RateTtlMs) return false;
+        kbps = m.Kbps;
+        at = m.At;
+        return true;
+    }
+
+    /// <summary>一个退避窗口只打一条日志，不在每轮每域名上刷屏。</summary>
+    private void LogThrottleState(bool throttledRound, bool throttledNow)
+    {
+        long until;
+        int hits;
+        bool shouldWarn, shouldClear;
+        lock (_throttleLock)
+        {
+            until = _throttleUntil;
+            hits = _throttleHits;
+            shouldWarn = throttledRound && _throttleLoggedAt != until;
+            if (shouldWarn) _throttleLoggedAt = until;
+            shouldClear = !throttledNow && _throttleLoggedAt != 0;
+            if (!throttledNow && _throttleLoggedAt != 0) _throttleLoggedAt = 0;
+        }
+        if (shouldWarn)
+        {
+            var sec = Math.Max(0, (until - Environment.TickCount64) / 1000);
+            _log($"探测被限流（429/403/503）：对端在掐探测频率（累计 {hits} 次），已降到最低压力 {sec}s，期间沿用已坐实结论 mode={Profiles.ModeKey}");
+        }
+        else if (shouldClear)
+        {
+            _log($"限流解除：恢复常规探测压力 mode={Profiles.ModeKey}");
+        }
+    }
 
     /// <summary>取出并清除"需要立刻预热"的标志。</summary>
     public bool ConsumeWarmRequest()
@@ -327,6 +418,9 @@ public sealed class Accelerator : IDisposable
             if (!IsBlacklisted(host, ip)) usable.Add(ip);
         }
 
+        // 压力闸：上一次探测被对端限流/封禁时，这一轮只做最小复验，绝不再加压。
+        var throttling = IsThrottled;
+
         var canConfirm = Prober.CanConfirm(family);
         var hasHttpRule = Prober.HasHttpRule(family);
         bool Trusted(ProbeResult r) => r != null && (canConfirm
@@ -359,16 +453,26 @@ public sealed class Accelerator : IDisposable
 
         if (prev.Count == 0)
         {
-            // 冷启动：先只探第一批（标准 12 / 省流量 6）。DNS 一次只回 6 条，
+            // 冷启动：先只探第一批（标准 6 / 省流量 4）。DNS 一次只回 6 条，
             // 探到 6 条坐实就够用；不够再补第二批，剩下的交给后续轮次的探索。
-            foreach (var ip in usable.Take(Profiles.ColdStartBatch)) AddProbe(ip, true);
+            // 被限流期间只探 2 条、不测速：只为确认"现在还是不是全被封着"。
+            var batch = throttling ? ColdThrottleBatch : Profiles.ColdStartBatch;
+            foreach (var ip in usable.Take(batch)) AddProbe(ip, !throttling);
         }
         else
         {
             // ① 首选 IP：每轮当场复验；仅当测速结论为空或过期才重新测速
             var p0 = prev[0];
-            var needRate = p0.RateKbps == 0 || p0.RateAt == 0 || now - p0.RateAt > Profiles.RateTtlMs;
+            var needRate = !throttling && (p0.RateKbps == 0 || p0.RateAt == 0 || now - p0.RateAt > Profiles.RateTtlMs);
             AddProbe(p0.Ip, needRate);
+
+            if (throttling)
+            {
+                // 被限流：其余已坐实结论全部沿用（不再握手），不探索、不借用、不整池补探。
+                carried.AddRange(prev.Skip(1));
+            }
+            else
+            {
 
             // ② 其余已坐实：按 VerifiedAt 最老的先排；过期的必验，超过半衰期且预算内轮换复验，新鲜的直接沿用
             var others = prev.Skip(1).OrderBy(r => r.VerifiedAt).ToList();
@@ -409,14 +513,18 @@ public sealed class Accelerator : IDisposable
                 AddProbe(ip, true);
                 explored++;
             }
+            }
         }
 
         var results = await ProbeAllRatedAsync(host, probeIPs, family, rateEligible, ct);
         results.AddRange(carried);
 
+        var throttledNow = IsThrottled;
+        var throttledRound = results.Any(r => r.Throttled);
+
         // 冷启动缺额补齐：第一批坐实不足 6 条时再补探第二批（最多补两波），
-        // 而不是一开始就把 24 个候选全探一遍。
-        if (prev.Count == 0)
+        // 而不是一开始就把 24 个候选全探一遍。撞上限流时绝不补探——补探只会让封禁更久。
+        if (prev.Count == 0 && !throttledNow)
         {
             for (var wave = 0; wave < 2 && results.Count(Trusted) < Profiles.DiscoverHealthy; wave++)
             {
@@ -429,7 +537,7 @@ public sealed class Accelerator : IDisposable
         }
 
         // 本轮一条可信结论都没有 → 立即整池补探，失败路径上的流量该花就花。
-        if (!results.Any(Trusted))
+        if (!results.Any(Trusted) && !throttledNow)
         {
             var rest = usable.Where(ip => !probed.Contains(ip) && !IsBlacklisted(host, ip)).ToList();
             if (rest.Count > 0)
@@ -441,7 +549,7 @@ public sealed class Accelerator : IDisposable
 
         // 跨族借用：本族候选为空、或一个都没坐实时，从别的族借几个按本族规则探（只走失败路径）。
         var borrowed = 0;
-        if (usable.Count == 0 || (canConfirm && !results.Any(r => r.Verified)))
+        if (!throttledNow && (usable.Count == 0 || (canConfirm && !results.Any(r => r.Verified))))
         {
             var extra = BorrowIPs(family).Where(ip => !IsBlacklisted(host, ip)).Take(Profiles.BorrowMax).ToList();
             if (extra.Count > 0)
@@ -495,10 +603,18 @@ public sealed class Accelerator : IDisposable
         var chosen = DiversifyAnswers(results.Select(r => r.Ip).ToList());
 
         // 回退顺序：探测坐实的结果 > 系统答案 > 公共答案 > 未测速的 DoH 结果。
+        // 被限流时改成：上一轮已坐实的结论 > 探测结果 > 各解析器原始答案。
+        // 被限流不代表网络坏，只代表"别再探了"；上游解析器在污染网络里给的答案本就是错的，
+        // 把它排到已坐实结论前面，正是"WiFi 下打不开 GitHub"的直接原因。
         if (!hasVerified)
         {
-            chosen = fromSystem.Concat(fromPublic).Concat(fromDoh).Concat(chosen).Distinct().ToList();
+            chosen = throttledNow && prev.Count > 0
+                ? prev.Select(r => r.Ip).Concat(chosen).Concat(fromSystem).Concat(fromPublic).Concat(fromDoh).Distinct().ToList()
+                : fromSystem.Concat(fromPublic).Concat(fromDoh).Concat(chosen).Distinct().ToList();
         }
+
+        LogThrottleState(throttledRound, throttledNow);
+        if (!throttledRound && hasTrusted) NotePressureOk();
 
         if (chosen.Count > 0)
         {
@@ -570,7 +686,8 @@ public sealed class Accelerator : IDisposable
             foreach (var d in dialed.OrderBy(d => d.TcpMs))
             {
                 if (rateSet.Count >= Profiles.RateCandidates) break;
-                if (rateEligible.Contains(d.Ip)) rateSet.Add(d.Ip);
+                // 这个 IP 刚在别的域名上测过速 → 直接沿用，不再重复下一遍 24/16KB
+                if (rateEligible.Contains(d.Ip) && !TryMemoRate(d.Ip, out _, out _)) rateSet.Add(d.Ip);
             }
         }
 
@@ -590,8 +707,22 @@ public sealed class Accelerator : IDisposable
                 _probeGate.Release();
             }
         }).ToArray();
-        var all = await Task.WhenAll(probeTasks);
-        return all.Where(r => r != null).ToList();
+        var all = (await Task.WhenAll(probeTasks)).Where(r => r != null).ToList();
+
+        // 被限流的结果不拉黑（上面只在 r == null 时拉黑）：这里只记"对端在掐我们"。
+        var throttled = all.Count(r => r.Throttled);
+        if (throttled > 0) NoteThrottle();
+        foreach (var r in all)
+        {
+            if (r.RateKbps > 0 && r.RateAt > 0) _rateMemo[r.Ip] = (r.RateKbps, r.RateAt);
+        }
+        for (var i = 0; i < all.Count; i++)
+        {
+            var r = all[i];
+            if (r.RateKbps > 0) continue;
+            if (TryMemoRate(r.Ip, out var kbps, out var at)) all[i] = r with { RateKbps = kbps, RateAt = at };
+        }
+        return all;
     }
 
     // ------------------------------------------------------------------ IPv6 通道
@@ -692,7 +823,10 @@ public sealed class Accelerator : IDisposable
             return new List<string>();
         }
 
-        var results = await ProbeAllRatedAsync(host, usable, family, null, ct);
+        // 压力闸：上一次探测被对端限流/封禁时，v6 通道也只探最少的几条，不再额外加压。
+        var throttling = IsThrottled;
+        var results = await ProbeAllRatedAsync(host, throttling ? usable.Take(ColdThrottleBatch).ToList() : usable, family, null, ct);
+
         var canConfirm = Prober.CanConfirm(family);
         var hasHttpRule = Prober.HasHttpRule(family);
         bool Ok(ProbeResult r) => r != null && (canConfirm ? r.Verified : (r.HttpCode.HasValue || !hasHttpRule));
@@ -767,6 +901,14 @@ public sealed class Accelerator : IDisposable
         _negatives.Clear();
         _stale.Clear();
         _blacklist.Clear();
+        // 换了出口 IP，限流压力与测速账本一并重来：新出口可能根本不被限流。
+        lock (_throttleLock)
+        {
+            _throttleHits = 0;
+            _throttleUntil = 0;
+            _throttleLoggedAt = 0;
+        }
+        _rateMemo.Clear();
         _confirmed.Clear();
         _roundSeq.Clear();
         lock (_latLock) _latEwmaMs = 0;

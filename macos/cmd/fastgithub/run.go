@@ -310,7 +310,7 @@ func joinIPs(ips []net.IP) string {
 func warmLoop(log *core.Logger, accel *core.Accelerator, stop <-chan struct{}) {
 	// 启动时先同步一次官方网段（force），再预热热点域名
 	var nextWarmAt time.Time
-	var lastLogged time.Duration = -1
+	var lastPace = ""
 	// 1 秒粒度检查：空闲退避时几乎空转（一次时钟比较），
 	// 但任何真实请求都能在 1 秒内把预热叫醒。
 	t := time.NewTicker(time.Second)
@@ -321,10 +321,18 @@ func warmLoop(log *core.Logger, accel *core.Accelerator, stop <-chan struct{}) {
 			return
 		case now := <-t.C:
 			idle := accel.Idle()
-			interval := core.WarmInterval(idle)
-			if interval != lastLogged {
-				lastLogged = interval
-				if interval == core.ActiveInterval() {
+			throttled := accel.Throttled()
+			interval := core.WarmInterval(idle, throttled)
+			// 只用"节奏状态"当键：抖动每次都不一样，拿间隔当键会每轮都打日志
+			pace := "normal"
+			if throttled {
+				pace = "throttled"
+			}
+			if pace != lastPace {
+				lastPace = pace
+				if idle < core.ActiveWindow() && throttled {
+					log.Infof("预热节奏：%s一轮（被限流，压力降到最低，%s档）", core.WarmIntervalText(interval), core.ProfileLabel(core.CurrentProfile()))
+				} else if idle < core.ActiveWindow() {
 					log.Infof("预热节奏：%s一轮（检测到 GitHub 请求，%s档）", core.WarmIntervalText(interval), core.ProfileLabel(core.CurrentProfile()))
 				} else {
 					log.Infof("空闲 %d 分钟，预热间隔放宽到 %s", int(idle.Minutes()), core.WarmIntervalText(interval))

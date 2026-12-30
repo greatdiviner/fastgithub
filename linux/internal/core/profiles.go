@@ -93,7 +93,7 @@ func ProfileMaxCandidates() int {
 	if IsLean() {
 		return 12
 	}
-	return 24
+	return 16
 }
 
 // ProfileRateCandidates 定量测速挑几个候选。
@@ -101,7 +101,7 @@ func ProfileRateCandidates() int {
 	if IsLean() {
 		return 2
 	}
-	return 4
+	return 3
 }
 
 // ProfileRateProbeBytes 测速字节上限；实际字节还要再按探测阶段实测带宽分档。
@@ -109,7 +109,7 @@ func ProfileRateProbeBytes() int {
 	if IsLean() {
 		return 16 * 1024
 	}
-	return 32 * 1024
+	return 24 * 1024
 }
 
 // ProfileBorrowMax 跨族借用上限（仅在失败路径触发）。
@@ -117,7 +117,7 @@ func ProfileBorrowMax() int {
 	if IsLean() {
 		return 2
 	}
-	return 4
+	return 3
 }
 
 // ProfileTTL IP 缓存有效期。
@@ -164,7 +164,7 @@ func ProfileReverifyPerRound() int {
 	if IsLean() {
 		return 3
 	}
-	return 6
+	return 4
 }
 
 // ProfileDiscoverPerRound 每轮最多探索几个"还没坐实过"的新候选。
@@ -172,7 +172,7 @@ func ProfileDiscoverPerRound() int {
 	if IsLean() {
 		return 1
 	}
-	return 2
+	return 1
 }
 
 // ProfileDiscoverHealthy 已坐实数量达到这个数，就认为池子够用：
@@ -185,7 +185,7 @@ func ProfileColdStartBatch() int {
 	if IsLean() {
 		return 4
 	}
-	return 8
+	return 6
 }
 
 // ProfileConfirmTTLFor 按族给出"结论可信多久"：只做 TLS+SAN 校验的族

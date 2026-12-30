@@ -43,19 +43,19 @@ public static class Profiles
     public static Action<string> Log { get; set; } = _ => { };
 
     /// <summary>一轮探测最多取几个候选。</summary>
-    public static int MaxCandidates => IsLean ? 12 : 24;
+    public static int MaxCandidates => IsLean ? 12 : 16;
 
     /// <summary>定量测速挑几个候选。</summary>
-    public static int RateCandidates => IsLean ? 2 : 4;
+    public static int RateCandidates => IsLean ? 2 : 3;
 
     /// <summary>测速字节上限；实际字节还要再按探测阶段实测带宽分档。</summary>
-    public static int RateProbeBytes => IsLean ? 16 * 1024 : 32 * 1024;
+    public static int RateProbeBytes => IsLean ? 16 * 1024 : 24 * 1024;
 
     /// <summary>跨族借用上限（仅在失败路径触发）。</summary>
-    public static int BorrowMax => IsLean ? 2 : 4;
+    public static int BorrowMax => IsLean ? 2 : 3;
 
     /// <summary>活跃期预热间隔。</summary>
-    public static long ActiveIntervalMs => IsLean ? 5 * 60_000L : 60_000L;
+    public static long ActiveIntervalMs => IsLean ? 5 * 60_000L : 90_000L;
 
     /// <summary>IP 缓存有效期。</summary>
     public static int TtlMs => IsLean ? 180_000 : 120_000;
@@ -76,10 +76,10 @@ public static class Profiles
     public static int ConfirmTtlMs => IsLean ? 8 * 60_000 : 5 * 60_000;
 
     /// <summary>每轮最多复验几条已坐实结论（含首选那一条）。</summary>
-    public static int ReverifyPerRound => IsLean ? 3 : 6;
+    public static int ReverifyPerRound => IsLean ? 3 : 4;
 
     /// <summary>每轮最多探索几个"还没坐实过"的新候选。</summary>
-    public static int DiscoverPerRound => IsLean ? 1 : 2;
+    public static int DiscoverPerRound => IsLean ? 1 : 1;
 
     /// <summary>定量测速结论的有效期：期内不再重复下载 32KB。</summary>
     public static int RateTtlMs => IsLean ? 15 * 60_000 : 10 * 60_000;
@@ -91,7 +91,7 @@ public static class Profiles
     /// 冷启动第一批探几个：整池 24 个全探一遍是纯浪费——DNS 一次只回 6 条，
     /// 探到 6 条坐实就够用了，剩下的等后续几轮探索慢慢补。标准 8 / 省流量 4。
     /// </summary>
-    public static int ColdStartBatch => IsLean ? 4 : 8;
+    public static int ColdStartBatch => IsLean ? 4 : 6;
 
     /// <summary>
     /// 只做 TLS+SAN 校验的族（RAW / ASSETS / PAGES / HEAD 类）没有内容指纹可比，

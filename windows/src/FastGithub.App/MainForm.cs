@@ -556,18 +556,24 @@ public sealed class MainForm : Form
         _ = Task.Run(async () =>
         {
             long nextWarmAt = 0;
-            long lastLogged = -1;
+            string lastPace = "";
             while (!ct.IsCancellationRequested)
             {
                 var now = Environment.TickCount64;
                 var idle = _accel.IdleMs;
-                var interval = WarmScheduler.IntervalMs(idle);
-                if (interval != lastLogged)
+                var throttled = _accel.IsThrottled;
+                var interval = WarmScheduler.IntervalMs(idle, throttled);
+                // 只用"节奏状态"当键：抖动每次都不一样，拿间隔当键会每轮都打日志
+                var pace = throttled ? "throttled" : "normal";
+                if (pace != lastPace)
                 {
-                    lastLogged = interval;
-                    AppLog.Write(idle < WarmScheduler.ActiveWindowMs
-                        ? $"预热节奏：{WarmScheduler.Describe(interval)}一轮（检测到 GitHub 请求，mode={Profiles.ModeKey}）"
-                        : $"空闲 {idle / 60_000} 分钟，预热间隔放宽到 {WarmScheduler.Describe(interval)}（mode={Profiles.ModeKey}）");
+                    lastPace = pace;
+                    if (idle < WarmScheduler.ActiveWindowMs && throttled)
+                        AppLog.Write($"预热节奏：{WarmScheduler.Describe(interval)}一轮（被限流，压力降到最低，mode={Profiles.ModeKey}）");
+                    else if (idle < WarmScheduler.ActiveWindowMs)
+                        AppLog.Write($"预热节奏：{WarmScheduler.Describe(interval)}一轮（检测到 GitHub 请求，mode={Profiles.ModeKey}）");
+                    else
+                        AppLog.Write($"空闲 {idle / 60_000} 分钟，预热间隔放宽到 {WarmScheduler.Describe(interval)}（mode={Profiles.ModeKey}）");
                 }
 
                 // 过期补刷优先：只刷刚过期的那几个域名，比跑一整套预热域名省得多

@@ -32,6 +32,10 @@ const (
 	VerdictAccept
 	// VerdictDegraded 读不到状态行 / 超时 / 非 HTTP 应答：不否决，只是不给加分。
 	VerdictDegraded
+	// VerdictThrottled 对端明确在限流/封禁我们（429 / 403 / 503 / 风控页）。
+	// 这和"IP 坏了"是两件事：被限流时拉黑毫无用处（整族会一起被限），
+	// 正确动作是把探测压力降下来、并保住上一轮已坐实的结论。
+	VerdictThrottled
 )
 
 // Rule 描述某族"三段式探测"的第三段怎么做。
@@ -65,8 +69,8 @@ var Rules = map[Family]Rule{
 		Needles: []string{"<!DOCTYPE", "<html"},
 		Classify: func(code int) Verdict {
 			switch {
-			case code == 429:
-				return VerdictAccept
+			case code == 429 || code == 403 || code == 503:
+				return VerdictThrottled
 			case code >= 200 && code < 400:
 				return VerdictAccept
 			default:
@@ -80,10 +84,15 @@ var Rules = map[Family]Rule{
 		Method: "GET", Path: "/rate_limit",
 		Needles: []string{"\"resources\""},
 		Classify: func(code int) Verdict {
-			if code == 200 || code == 429 {
+			switch {
+			case code == 200:
 				return VerdictAccept
+			case code == 429 || code == 403 || code == 503:
+				// 匿名配额只有 60 次/小时，共享出口（公司/校园/大 NAT 的 WiFi）上几分钟就能撞到 403。
+				return VerdictThrottled
+			default:
+				return VerdictReject
 			}
-			return VerdictReject
 		},
 	},
 	FamilyCodeload: {
@@ -91,10 +100,14 @@ var Rules = map[Family]Rule{
 		// codeload 对不存在的路径会返回 404，对错误边缘常返回 301 回源。
 		Method: "HEAD", Path: "/octocat/Hello-World/zip/refs/heads/master",
 		Classify: func(code int) Verdict {
-			if code == 200 || code == 429 {
+			switch {
+			case code == 200:
 				return VerdictAccept
+			case code == 429 || code == 403 || code == 503:
+				return VerdictThrottled
+			default:
+				return VerdictReject
 			}
-			return VerdictReject
 		},
 	},
 	FamilyUploads: {
@@ -105,6 +118,8 @@ var Rules = map[Family]Rule{
 			switch {
 			case code == 301 || code == 302:
 				return VerdictReject
+			case code == 429 || code == 403:
+				return VerdictThrottled
 			case code >= 500:
 				return VerdictReject
 			default:

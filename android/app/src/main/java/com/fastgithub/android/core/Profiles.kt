@@ -40,19 +40,19 @@ object Profiles {
     }
 
     /** 一轮探测最多取多少个候选。 */
-    val maxCandidates: Int get() = if (isLean) 12 else 24
+    val maxCandidates: Int get() = if (isLean) 12 else 16
 
     /** 定量测速挑几个候选（并发测速会互相抢带宽）。 */
-    val rateCandidates: Int get() = if (isLean) 2 else 4
+    val rateCandidates: Int get() = if (isLean) 2 else 3
 
     /** 测速字节上限；实际字节还要再按探测阶段实测带宽分档。 */
-    val rateProbeBytes: Int get() = if (isLean) 16 * 1024 else 32 * 1024
+    val rateProbeBytes: Int get() = if (isLean) 16 * 1024 else 24 * 1024
 
     /** 跨族借用的上限（仅在失败路径触发）。 */
-    val borrowMax: Int get() = if (isLean) 2 else 4
+    val borrowMax: Int get() = if (isLean) 2 else 3
 
     /** 活跃期预热间隔。 */
-    val activeIntervalMs: Long get() = if (isLean) 5 * 60_000L else 60_000L
+    val activeIntervalMs: Long get() = if (isLean) 5 * 60_000L else 90_000L
 
     /** IP 缓存有效期。 */
     val ttlMs: Long get() = if (isLean) 180_000L else 120_000L
@@ -72,10 +72,10 @@ object Profiles {
     val confirmTtlMs: Long get() = if (isLean) 8 * 60_000L else 5 * 60_000L
 
     /** 每轮最多复验几条已坐实结论（含首选那一条）。 */
-    val reverifyPerRound: Int get() = if (isLean) 3 else 6
+    val reverifyPerRound: Int get() = if (isLean) 3 else 4
 
     /** 每轮最多探索几个"还没坐实过"的新候选。 */
-    val discoverPerRound: Int get() = if (isLean) 1 else 2
+    val discoverPerRound: Int get() = if (isLean) 1 else 1
 
     /** 定量测速结论的有效期：期内不再重复下载 32KB。 */
     val rateTtlMs: Long get() = if (isLean) 15 * 60_000L else 10 * 60_000L
@@ -87,7 +87,7 @@ object Profiles {
      * 冷启动第一批探几个：整池 24 个全探一遍是纯浪费——DNS 一次只回 6 条，
      * 探到 6 条坐实就够用了，剩下的等后续几轮的探索慢慢补。标准 8 / 省流量 4。
      */
-    val coldStartBatch: Int get() = if (isLean) 4 else 8
+    val coldStartBatch: Int get() = if (isLean) 4 else 6
 
     /**
      * 只做 TLS+SAN 校验的族（RAW / ASSETS / PAGES）没有内容指纹可比，结论衰减更慢，

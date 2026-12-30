@@ -31,6 +31,8 @@ type Result struct {
 	VerifiedAt time.Time
 	// RateAt 是"最近一次定量测速"的时刻；TTL 内不再重新下载测速。
 	RateAt time.Time
+	// Throttled 表示对端在限流/封禁我们，而不是这个 IP 坏了。
+	Throttled bool
 }
 
 // 探测超时。与 Windows / Android 版保持相同量级：
@@ -191,9 +193,20 @@ func (p *Prober) probeConn(ctx context.Context, host string, ip net.IP, fam Fami
 		} else {
 			res.Code = code
 			res.Verdict = rule.Classify(code)
-			if res.Verdict == VerdictAccept {
+			switch {
+			case res.Verdict == VerdictThrottled:
+				// 限流/封禁先于"假边缘"判定：403/429/503 说明对端在掐探测频率，
+				// 不是这个 IP 不能用。当成 IP 坏了会拉黑整族、还会升级成整池补探，越探越封。
+				res.Throttled = true
+				res.Verified = false
+			case res.Verdict == VerdictAccept:
 				// 没有内容指纹的族（HEAD/POST）状态行通过即算坐实
 				res.Verified = len(rule.Needles) == 0 || containsAny(body, rule.Needles)
+				// 200 但挂的是风控页（rate limit / Access denied / 验证码）：同样算被限流
+				if !res.Verified && len(rule.Needles) > 0 && looksBlocked(body) {
+					res.Throttled = true
+					res.Verdict = VerdictThrottled
+				}
 			}
 			// 证书必须"是给这个域名的"：只验链会被装根证书的企业/运营商代理骗过去，
 			// 内容指纹能拦网页，却拦不住 API 的 JSON。核 SAN 不花流量。
@@ -348,6 +361,31 @@ func min(a, b int) int {
 }
 
 // containsAny 做大小写不敏感的子串匹配（chunked 传输下内容前会夹 chunk 长度行，用包含判断即可）。
+// blockMarkers 是风控/拦截页的特征词（小写）：命中了就说明对面在挡人，而不是内容不对。
+var blockMarkers = []string{
+	"rate limit",
+	"too many requests",
+	"access denied",
+	"request blocked",
+	"you have been blocked",
+	"captcha",
+	"verify you are human",
+}
+
+// looksBlocked 判断一段响应体是不是风控页（200 也可能挂拦截页）。
+func looksBlocked(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	low := strings.ToLower(string(body))
+	for _, m := range blockMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsAny(body []byte, needles []string) bool {
 	if len(body) == 0 || len(needles) == 0 {
 		return false

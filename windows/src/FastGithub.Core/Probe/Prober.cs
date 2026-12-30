@@ -29,6 +29,13 @@ public sealed record ProbeResult(string Ip, int TcpMs, int TlsMs, int? HttpCode)
 
     /// <summary>最近一次定量测速的时刻（unix 毫秒）；TTL 内不再重复下载测速。</summary>
     public long RateAt { get; init; }
+
+    /// <summary>
+    /// 对端明确在限流/封禁我们（429 / 403 / 503，或 200 挂了个风控页），而不是这个 IP 坏了。
+    /// 这两种情况必须分开：IP 坏了 → 拉黑 15 分钟换下一个；被限流 → 拉黑毫无用处
+    /// （整族会一起被限），正确动作是把探测压力降下来并保住已坐实的结论。
+    /// </summary>
+    public bool Throttled { get; init; }
 }
 
 /// <summary>一个族的探测规格：请求形状 + 响应体内容指纹。Needles 为 null 表示该族没有可比对的内容。</summary>
@@ -162,6 +169,13 @@ public sealed class Prober
                     if (rateBytes > 0) rateAt = Now;
                 }
 
+                // 限流/封禁先于"假边缘"判定：403/429/503 说明对端在掐我们的探测频率，
+                // 不是这个 IP 不能用。当成 IP 坏了会拉黑整族、还升级成整池补探，越探越封。
+                if (code.HasValue && IsThrottleCode(code.Value))
+                {
+                    return new ProbeResult(ip, tcpMs, tlsMs, code) { Throttled = true, RateKbps = rateKbps };
+                }
+
                 // 拿到明确错误状态 → 假边缘，直接淘汰
                 if (code.HasValue && !spec.Rule.Accept(code.Value)) return null;
 
@@ -169,6 +183,11 @@ public sealed class Prober
                 {
                     // HEAD / POST 这类没有可比对内容的族：状态行通过即视为坐实
                     verified = spec.Needles == null || ContainsAny(result.Body, spec.Needles);
+                    // 200 但挂的是风控页（rate limit / Access denied / 验证码）：同样算被限流
+                    if (!verified && spec.Needles != null && spec.Needles.Length > 0 && LooksBlocked(result.Body))
+                    {
+                        return new ProbeResult(ip, tcpMs, tlsMs, code) { Throttled = true };
+                    }
                 }
 
                 // 证书必须"是给这个域名的"：只验链会被装根证书的企业/运营商代理骗过去。
@@ -314,6 +333,27 @@ public sealed class Prober
                 return null;
         }
     }
+
+    /// <summary>限流/封禁类状态码：429 太频繁、403 被拒（API 超额也是 403）、503 服务端挡人。</summary>
+    private static bool IsThrottleCode(int code) => code == 429 || code == 403 || code == 503;
+
+    /// <summary>200 也可能是风控页：CDN 拦截页、验证码页、限流提示页。</summary>
+    private static bool LooksBlocked(string body)
+    {
+        if (string.IsNullOrEmpty(body)) return false;
+        foreach (var m in BlockMarkers)
+        {
+            if (body.IndexOf(m, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+        }
+        return false;
+    }
+
+    /// <summary>风控/拦截页的特征词（大小写不敏感）：命中了就说明对面在挡人，不是内容不对。</summary>
+    private static readonly string[] BlockMarkers =
+    {
+        "rate limit", "too many requests", "access denied", "request blocked",
+        "you have been blocked", "captcha", "verify you are human",
+    };
 
     private static bool ContainsAny(string body, string[] needles)
     {

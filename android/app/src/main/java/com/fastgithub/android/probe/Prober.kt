@@ -38,6 +38,14 @@ class Prober {
         val verifiedAt: Long = 0L,
         /** 最近一次定量测速的时刻（毫秒）；TTL 内不再重复下载测速。 */
         val rateAt: Long = 0L,
+        /**
+         * 对端明确在**限流/封禁我们**（429 / 403 / 503，或 200 挂了个风控页），而不是这个 IP 坏了。
+         *
+         * 这两种情况必须分开处理：IP 坏了 → 拉黑 15 分钟换下一个；
+         * 被限流 → 拉黑毫无用处（整族候选会一起被限流，黑完就只剩被污染的备用答案），
+         * 正确动作是**把探测压力降下来**并保住上一轮已坐实的结论。
+         */
+        val throttled: Boolean = false,
     ) {
         val scoreMs: Int get() = tcpMs + tlsMs
     }
@@ -117,12 +125,22 @@ class Prober {
                 val readMs = if (rateBytes > 0) RATE_BODY_READ_MS else BODY_READ_MS
                 val probe = httpCheck(ssl, host, rule, cap, readMs)
                 code = probe.code
+                // 限流/封禁先于"假边缘"判定：403/429/503 说明对端在掐我们的探测频率，
+                // 不是这个 IP 不能用。当成 IP 坏了会拉黑整族候选、还会升级成整池补探，
+                // 越探越封——这正是"WiFi 下打不开、流量下正常"的成因。
+                if (code != null && isThrottleCode(code)) {
+                    return Result(ip, tcpMs, tlsMs, code, false, 0, 0L, 0L, throttled = true)
+                }
                 if (code != null && !rule.accept(code)) {
                     return null      // 拿到明确错误状态 → 判定假边缘
                 }
                 if (code != null) {
                     // 没有内容指纹的族（HEAD/POST）状态行通过即算坐实
                     verified = rule.needles.isEmpty() || containsAny(probe.head, rule.needles)
+                    // 200 但挂的是风控页（"rate limit" / "Access denied" / 验证码）：也算被限流
+                    if (!verified && rule.needles.isNotEmpty() && looksBlocked(probe.head)) {
+                        return Result(ip, tcpMs, tlsMs, code, false, 0, 0L, 0L, throttled = true)
+                    }
                 }
                 // 证书必须"是给这个域名的"：只验链会被装了根证书的企业/运营商代理骗过去，
                 // 内容指纹能拦网页，却拦不住 API 的 JSON（JSON 指纹天然弱）。核 SAN 零流量。
@@ -301,6 +319,16 @@ class Prober {
         return needles.any { it.isNotEmpty() && text.contains(it.lowercase()) }
     }
 
+    /** 限流/封禁类状态码：429 太频繁、403 被拒（API 超额也是 403）、503 服务端挡人。 */
+    private fun isThrottleCode(code: Int): Boolean = code == 429 || code == 403 || code == 503
+
+    /** 200 也可能是风控页：CDN 拦截页、验证码页、限流提示页。识别出来就不当成"内容不对的假边缘"。 */
+    private fun looksBlocked(body: ByteArray?): Boolean {
+        if (body == null || body.isEmpty()) return false
+        val text = String(body, Charsets.UTF_8).lowercase()
+        return BLOCK_MARKERS.any { text.contains(it) }
+    }
+
     private fun readLine(input: InputStream, cap: Int): String? {
         val sb = StringBuilder()
         while (sb.length < cap) {
@@ -332,5 +360,16 @@ class Prober {
 
         /** 定量测速时 body 的预算：32KB 在 1Mbps 上也要 260ms，400ms 会误判成慢。 */
         const val RATE_BODY_READ_MS = 1200
+
+        /** 风控/拦截页的特征词（小写）：命中了就说明对面在挡人，而不是内容不对。 */
+        val BLOCK_MARKERS = listOf(
+            "rate limit",
+            "too many requests",
+            "access denied",
+            "request blocked",
+            "you have been blocked",
+            "captcha",
+            "verify you are human",
+        )
     }
 }

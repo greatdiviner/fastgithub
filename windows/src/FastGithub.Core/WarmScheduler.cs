@@ -29,14 +29,27 @@ public static class WarmScheduler
             ? ActiveIntervalMs * 2
             : ActiveIntervalMs;
 
-    /// <summary>按空闲时长给出下一轮预热的间隔：越久没人用，间隔越长。</summary>
-    public static long IntervalMs(long idleMs)
+    /// <summary>
+    /// 按空闲时长给出下一轮预热的间隔：越久没人用，间隔越长。
+    /// throttled 为真（对端在限流我们）时间隔拉到 3 倍、封顶 2 小时：
+    /// 这时候"少探一轮"比"探得准"重要，已坐实结论还能继续用，用户无感。
+    /// </summary>
+    public static long IntervalMs(long idleMs, bool throttled = false)
     {
-        if (idleMs < ActiveWindowMs) return ActiveIntervalNowMs;
-        if (idleMs < 15 * 60_000L) return ShortIdleIntervalMs;
-        if (idleMs < 60 * 60_000L) return LongIdleIntervalMs;
-        return DeepIdleIntervalMs;
+        var @base = idleMs < ActiveWindowMs ? ActiveIntervalNowMs
+            : idleMs < 15 * 60_000L ? ShortIdleIntervalMs
+            : idleMs < 60 * 60_000L ? LongIdleIntervalMs
+            : DeepIdleIntervalMs;
+        if (throttled) @base = Math.Min(@base * 3, DeepIdleIntervalMs);
+        return Jitter(@base);
     }
+
+    /// <summary>
+    /// 节奏抖动 ±15%：探测请求不要永远踩在同一秒上。
+    /// 多设备共享同一个出口（办公室/校园 WiFi）时，锁步探测会叠成一道突发流量，
+    /// 这类突发最容易被 CDN 判成爬虫。抖动只改"什么时候探"，不改"探多少"。
+    /// </summary>
+    public static long Jitter(long ms) => (long)(ms * (0.85 + Random.Shared.NextDouble() * 0.30));
 
     /// <summary>间隔的人话说明，日志用（放宽后的 120 秒 / 600 秒也要说得出来）。</summary>
     public static string Describe(long intervalMs)
