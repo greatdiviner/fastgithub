@@ -22,6 +22,9 @@ const (
 var (
 	profileMu      sync.RWMutex
 	currentProfile = ProfileStandard
+	// forceLean 是用户手动钉住的"强制省流量"：热点 / 5G CPE / 某些运营商 APN 会被判成
+	// 不限量网络，自动判档在这种场景下是错的，只能让用户自己钉住。
+	forceLean bool
 )
 
 // ProfileLog 是切档位时的日志出口（run.go 启动时接上 logger）。
@@ -37,10 +40,30 @@ func CurrentProfile() Profile {
 // IsLean 当前是否省流量档。
 func IsLean() bool { return CurrentProfile() == ProfileLean }
 
-// SetProfile 切换档位；返回是否真的变了。
+// SetForceLean 开关"强制省流量"。打开时立刻钉到省流量档，此后的不限量判定不再切回去。
+func SetForceLean(on bool) {
+	profileMu.Lock()
+	forceLean = on
+	if on {
+		currentProfile = ProfileLean
+	}
+	profileMu.Unlock()
+}
+
+// ForceLean 返回是否处于"强制省流量"。
+func ForceLean() bool {
+	profileMu.RLock()
+	defer profileMu.RUnlock()
+	return forceLean
+}
+
+// SetProfile 切换档位；返回是否真的变了。强制省流量期间忽略标准档请求。
 func SetProfile(p Profile) bool {
 	profileMu.Lock()
 	defer profileMu.Unlock()
+	if forceLean && p == ProfileStandard {
+		return false
+	}
 	if currentProfile == p {
 		return false
 	}
@@ -146,6 +169,28 @@ func ProfileDiscoverPerRound() int {
 // ProfileDiscoverHealthy 已坐实数量达到这个数，就认为池子够用：
 // 探索降到隔轮 1 个，把流量省下来。
 const ProfileDiscoverHealthy = 6
+
+// ProfileColdStartBatch 冷启动第一批探几个：整池 24 个全探一遍是纯浪费——
+// DNS 一次只回 6 条，探到 6 条坐实就够用，剩下的等后续轮次的探索慢慢补。
+func ProfileColdStartBatch() int {
+	if IsLean() {
+		return 4
+	}
+	return 8
+}
+
+// ProfileConfirmTTLFor 按族给出"结论可信多久"：只做 TLS+SAN 校验的族
+// （RAW / ASSETS / PAGES）没有内容指纹可比，结论衰减更慢，复验周期按 2 倍算。
+func ProfileConfirmTTLFor(hasHTTPRule bool) time.Duration {
+	if hasHTTPRule {
+		return ProfileConfirmTTL()
+	}
+	return ProfileConfirmTTL() * 2
+}
+
+// HealthyRoundsBeforeSlowdown 连续这么多轮"首选坐实"之后，活跃期节奏放宽一倍；
+// 任何一次失败立刻回到原节奏。
+const HealthyRoundsBeforeSlowdown = 3
 
 // ProfileRateTTL 定量测速结论的有效期：期内不再重复下载 32KB。
 func ProfileRateTTL() time.Duration {
