@@ -19,6 +19,9 @@ type NetKindDetector struct {
 	lastCheckAt time.Time
 	root        string // /sys/class/net，测试可替换
 	interval    time.Duration
+	// lastDecision 是上一次决定（网络标签|自动判档|是否强制省流量）。只在变化时打日志：
+	// 面板每个刷新周期都会调 Refresh()，不去重就会每隔几秒刷一行"保持省流量档"。
+	lastDecision string
 }
 
 // NetWatcher 是进程内全局探测器（与 Traffic、Accelerator 一样，单进程单实例）。
@@ -55,14 +58,23 @@ func (d *NetKindDetector) Refresh(force bool) {
 	if kind == NetMobile {
 		profile = ProfileLean
 	}
-	if SetProfile(profile) {
+	switched := SetProfile(profile)
+	decision := fmt.Sprintf("%s|%s|%t", label, profile, ForceLean())
+	d.mu.Lock()
+	changed := decision != d.lastDecision
+	d.lastDecision = decision
+	d.mu.Unlock()
+	if !changed {
+		return
+	}
+	if switched {
 		where := "不限量"
 		if profile == ProfileLean {
 			where = "计费"
 		}
 		ProfileLog(fmt.Sprintf("网络变为%s（%s），探测切到%s档", where, label, ProfileLabel(profile)))
 	} else if ForceLean() && profile == ProfileStandard {
-		// 用户钉了"强制省流量"：判成不限量也不切回去，但要让他知道为什么没切
+		// 用户钉了"强制省流量"：判成不限量也不切回去，但要让他知道为什么没切（每个网络状态只说一次）
 		ProfileLog(fmt.Sprintf("网络变为不限量（%s），但已强制省流量档，保持省流量档", label))
 	}
 }
