@@ -19,6 +19,11 @@ import com.fastgithub.android.core.TrafficMeter.Kind
  */
 object NetworkKind {
 
+    /** 上一次决定（网络标签|自动判档|是否强制省流量）。只在变化时打日志：
+     *  界面每秒刷新都会调 refresh()，不去重就会每秒刷一行"保持省流量档"。 */
+    @Volatile
+    private var lastDecision: String? = null
+
     fun refresh(cm: ConnectivityManager?) {
         if (cm == null) return
 
@@ -50,10 +55,14 @@ object NetworkKind {
         // 同一套判据同时决定"探测档位"：计费网络（蜂窝，或计费 WiFi 热点）走省流量档。
         // 流量记账仍然只分 移动数据 / WiFi 两桶，档位是另一回事，别把两个概念混在一起。
         val profile = if (kind == Kind.MOBILE || metered) Profile.LEAN else Profile.STANDARD
-        if (Profiles.set(profile)) {
+        val switched = Profiles.set(profile)
+        val decision = "$label|${profile.name}|${Profiles.forceLean}"
+        if (decision == lastDecision) return
+        lastDecision = decision
+        if (switched) {
             AppState.log("网络变为${if (profile == Profile.LEAN) "计费" else "不限量"}（$label），探测切到${profile.label}档")
         } else if (Profiles.forceLean && profile == Profile.STANDARD) {
-            // 用户钉了"强制省流量"：判成不限量也不切回去，但要让他知道为什么没切
+            // 用户钉了"强制省流量"：判成不限量也不切回去，但要让他知道为什么没切（每个网络状态只说一次）
             AppState.log("网络变为不限量（$label），但已强制省流量档，保持省流量档")
         }
     }

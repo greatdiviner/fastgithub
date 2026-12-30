@@ -13,6 +13,10 @@ public static class NetworkKindWatcher
 {
     private static long _lastCheckAt;
 
+    /// <summary>上一次决定（网络标签|自动判档|是否强制省流量）。只在变化时打日志：
+    /// 界面每秒刷新都会调 Refresh()，不去重就会每 5 秒刷一行"保持省流量档"。</summary>
+    private static string _lastDecision;
+
     /// <summary>每 5 秒最多真扫一次网卡：界面每秒刷新，但不能每秒枚举一遍。</summary>
     private const long CheckIntervalMs = 5_000;
 
@@ -53,13 +57,17 @@ public static class NetworkKindWatcher
         // 同一套判据同时决定"探测档位"：蜂窝（WWAN 网卡）走省流量档。
         // 流量记账仍然只分 移动数据 / WiFi 两桶，档位是另一回事。
         var profile = kind == TrafficMeter.NetKind.Mobile ? Profile.Lean : Profile.Standard;
-        if (Profiles.Set(profile))
+        var switched = Profiles.Set(profile);
+        var decision = $"{label}|{profile}|{(Profiles.ForceLean ? "1" : "0")}";
+        if (decision == _lastDecision) return;
+        _lastDecision = decision;
+        if (switched)
         {
             Profiles.Log($"网络变为{(profile == Profile.Lean ? "计费" : "不限量")}（{label}），探测切到{Profiles.LabelOf(profile)}档");
         }
         else if (Profiles.ForceLean && profile == Profile.Standard)
         {
-            // 用户钉了"强制省流量"：网络判成不限量也不切回去，但要让他知道为什么没切。
+            // 用户钉了"强制省流量"：网络判成不限量也不切回去，但要让他知道为什么没切（每个网络状态只说一次）。
             Profiles.Log($"网络变为不限量（{label}），但已强制省流量档，保持省流量档");
         }
     }
