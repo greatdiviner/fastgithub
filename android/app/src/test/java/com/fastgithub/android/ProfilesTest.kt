@@ -39,11 +39,12 @@ class ProfilesTest {
             )
         }
 
-        assertEquals(24, std.candidates); assertEquals(12, lean.candidates)
-        assertEquals(4, std.rateCands); assertEquals(2, lean.rateCands)
-        assertEquals(32 * 1024, std.rateBytes); assertEquals(16 * 1024, lean.rateBytes)
-        assertEquals(4, std.borrow); assertEquals(2, lean.borrow)
-        assertEquals(60_000L, std.activeMs); assertEquals(5 * 60_000L, lean.activeMs)
+        // 1.0.26 现值（标准档 1.0.25 起降过压力：候选 24→16、测速 3×24KB、复验 4）
+        assertEquals(16, std.candidates); assertEquals(12, lean.candidates)
+        assertEquals(3, std.rateCands); assertEquals(2, lean.rateCands)
+        assertEquals(24 * 1024, std.rateBytes); assertEquals(16 * 1024, lean.rateBytes)
+        assertEquals(3, std.borrow); assertEquals(2, lean.borrow)
+        assertEquals(90_000L, std.activeMs); assertEquals(5 * 60_000L, lean.activeMs)
         assertEquals(120_000L, std.ttlMs); assertEquals(180_000L, lean.ttlMs)
         assertEquals(10_000L, std.negMs); assertEquals(30_000L, lean.negMs)
         assertEquals(6, std.warms); assertEquals(3, lean.warms)

@@ -38,8 +38,8 @@ class RotationTest {
         try {
             Profiles.current = com.fastgithub.android.core.Profile.STANDARD
             assertEquals(5 * 60_000L, Profiles.confirmTtlMs)
-            assertEquals(6, Profiles.reverifyPerRound)
-            assertEquals(2, Profiles.discoverPerRound)
+            assertEquals(4, Profiles.reverifyPerRound)
+            assertEquals(1, Profiles.discoverPerRound)
             assertEquals(10 * 60_000L, Profiles.rateTtlMs)
             Profiles.current = com.fastgithub.android.core.Profile.LEAN
             assertEquals(8 * 60_000L, Profiles.confirmTtlMs)
