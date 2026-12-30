@@ -79,6 +79,12 @@ public sealed class Prober
     /// <summary>定量测速时给 body 的预算：32KB 在 1Mbps 上也要 260ms，400ms 会误判。</summary>
     private const int RateReadMs = 1200;
 
+    /// <summary>
+    /// 一次 TLS 握手的链路字节（本机实测 1.87–1.97KB：客户端 hello 约 0.6KB、证书链回包约 1.4KB），取 2KB。
+    /// 这段以前完全没计入统计，界面数字因此比真实链路少约 20%，用户误以为"探测变便宜了"。
+    /// </summary>
+    internal const int TlsHandshakeBytes = 2048;
+
     private const int ConnectTimeoutMs = 2000;
     private const int ReadTimeoutMs = 2500;
 
@@ -135,6 +141,8 @@ public sealed class Prober
                 await ssl.AuthenticateAsClientAsync(options, cts.Token);
             }
             var tlsMs = (int)sw.ElapsedMilliseconds;
+            // 握手本身的字节也算探测开销：只做 TLS 校验的族（RAW/ASSETS/PAGES）就靠这一笔入账。
+            TrafficMeter.Add(TlsHandshakeBytes);
 
             int? code = null;
             var verified = false;
