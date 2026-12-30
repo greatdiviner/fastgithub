@@ -303,7 +303,12 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 	//   ③ 少量探索没坐实过的新候选（池子健康时隔轮才探 1 个）。
 	now := time.Now()
 	prev := a.confirmedList(host)
-	confirmTTL := ProfileConfirmTTL()
+	// 只验 TLS+SAN 的族（RAW / ASSETS / PAGES）没有内容指纹可比，结论衰减慢，复验周期按 2 倍算。
+	hasHTTPRule := func() bool {
+		r, ok := Rules[fam]
+		return ok && !r.SkipHTTP()
+	}()
+	confirmTTL := ProfileConfirmTTLFor(hasHTTPRule)
 	var probeIPs []net.IP
 	probed := map[string]bool{}
 	rateEligible := map[string]bool{}
@@ -338,7 +343,13 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 	}
 
 	if len(prev) == 0 {
-		for _, ip := range usable {
+		// 冷启动：先只探第一批（标准 8 / 省流量 4）。DNS 一次只回 6 条，
+		// 探到 6 条坐实就够用；不够再补第二批，剩下的交给后续轮次的探索。
+		batch := ProfileColdStartBatch()
+		for i, ip := range usable {
+			if i >= batch {
+				break
+			}
 			addProbe(ip, true)
 		}
 	} else {
@@ -414,6 +425,32 @@ func (a *Accelerator) compute(host string, fam Family) []net.IP {
 
 	results := a.probeAllRated(ctx, host, probeIPs, fam, rateEligible)
 	results = append(results, carried...)
+
+	// 冷启动缺额补齐：第一批坐实不足 6 条时再补探第二批（最多补两波），
+	// 而不是一开始就把整池候选全探一遍。
+	if len(prev) == 0 {
+		for wave := 0; wave < 2 && countTrusted(results, trustedFn) < ProfileDiscoverHealthy; wave++ {
+			batch := ProfileColdStartBatch()
+			var next []net.IP
+			rateSet := map[string]bool{}
+			for _, ip := range usable {
+				if len(next) >= batch {
+					break
+				}
+				k := ip.String()
+				if probed[k] || a.isBlacklisted(host, k) {
+					continue
+				}
+				probed[k] = true
+				next = append(next, ip)
+				rateSet[k] = true
+			}
+			if len(next) == 0 {
+				break
+			}
+			results = append(results, a.probeAllRated(ctx, host, next, fam, rateSet)...)
+		}
+	}
 
 	// 本轮一条可信结论都没有（首选挂了 / 轮换全灭 / 冷启动全灭）→ 立即整池补探，
 	// 与原行为一致，失败路径上的流量该花就花。
@@ -889,6 +926,16 @@ func subnet24(ip net.IP) string {
 }
 
 // anyTrusted 有没有任何一条"可信结论"（有指纹族=内容坐实；无指纹族=TLS+SAN 通过）。
+func countTrusted(results []*Result, fn func(*Result) bool) int {
+	n := 0
+	for _, r := range results {
+		if fn(r) {
+			n++
+		}
+	}
+	return n
+}
+
 func anyTrusted(results []*Result, fn func(*Result) bool) bool {
 	for _, r := range results {
 		if fn(r) {
