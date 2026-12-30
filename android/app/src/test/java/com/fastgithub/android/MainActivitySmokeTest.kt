@@ -26,6 +26,27 @@ import org.robolectric.annotation.Config
 class MainActivitySmokeTest {
 
     @Test
+    fun showsVersionBadge() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val tv = controller.get().findViewById<android.widget.TextView>(R.id.tvVersion)
+        assertNotNull("版本号徽章必须存在", tv)
+        val text = tv.text.toString()
+        assertTrue("版本号应以 v 开头且带数字，实际：$text", text.startsWith("v") && text.any { it.isDigit() })
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun showsProbeTrafficLine() {
+        val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val tv = controller.get().findViewById<android.widget.TextView>(R.id.tvTraffic)
+        assertNotNull("探测流量这一行必须存在", tv)
+        val text = tv.text.toString()
+        assertTrue("应同时给出移动数据 / WiFi / 合计三桶，实际：$text", 
+            text.contains("移动数据") && text.contains("WiFi") && text.contains("合计"))
+        controller.pause().stop().destroy()
+    }
+
+    @Test
     fun launchesWithoutCrash() {
         val controller = Robolectric.buildActivity(MainActivity::class.java).setup()
         assertNotNull(controller.get() as? AppCompatActivity)
