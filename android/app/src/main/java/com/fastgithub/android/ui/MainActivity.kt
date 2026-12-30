@@ -23,6 +23,8 @@ import com.fastgithub.android.R
 import com.fastgithub.android.core.AppState
 import com.fastgithub.android.core.LogFollow
 import com.fastgithub.android.core.HealthStats
+import com.fastgithub.android.core.Profiles
+import com.fastgithub.android.core.WarmScheduler
 import com.fastgithub.android.core.TrafficMeter
 import com.fastgithub.android.net.NetworkKind
 import com.fastgithub.android.databinding.ActivityMainBinding
@@ -83,6 +85,7 @@ class MainActivity : AppCompatActivity() {
         HealthStats.init(this)
         showVersion()
         wireSwitch()
+        wireLean()
         wireButtons()
         wireTraffic()
         wireLogScroll()
@@ -132,6 +135,25 @@ class MainActivity : AppCompatActivity() {
             } else {
                 GithubVpnService.stop(this)
             }
+        }
+    }
+
+    /**
+     * 强制省流量开关：热点 / 5G CPE / 某些运营商 APN 会被系统判成不限量，
+     * 自动判档只能让用户自己钉住；选择落 SharedPreferences，重启后仍然生效。
+     */
+    private fun wireLean() {
+        val sp = getSharedPreferences("fastgithub_settings", MODE_PRIVATE)
+        val on = sp.getBoolean("force_lean", false)
+        Profiles.setForceLean(on)
+        b.switchLean.isChecked = on
+        b.switchLean.setOnCheckedChangeListener { _, checked ->
+            Profiles.setForceLean(checked)
+            sp.edit().putBoolean("force_lean", checked).apply()
+            AppState.log(
+                if (checked) "已强制省流量档：探测间隔 ${WarmScheduler.activeIntervalNowMs / 1000} 秒，候选与测速减半"
+                else "已取消强制省流量档：按网络类型自动判档（当前 ${Profiles.current.label}）"
+            )
         }
     }
 
