@@ -19,33 +19,44 @@ public sealed record ProbeResult(string Ip, int TcpMs, int TlsMs, int? HttpCode)
     public bool Verified { get; init; }
 
     /// <summary>
-    /// 实测下载速率（kbps），0 表示这一轮没测（只做了握手 + 2KB 校验）。
+    /// 实测下载速率（kbps），0 表示这一轮没测（只做了握手 + 1KB 校验）。
     /// 注意单位：bytes*8 / ms 就是 kbps（1 bit/ms = 1 kbps）。
     /// </summary>
     public int RateKbps { get; init; }
+
+    /// <summary>最近一次坐实（指纹命中 / 无指纹族的 TLS+SAN 通过）的时刻（unix 毫秒）；轮换复验靠它判断还能信多久。</summary>
+    public long VerifiedAt { get; init; }
+
+    /// <summary>最近一次定量测速的时刻（unix 毫秒）；TTL 内不再重复下载测速。</summary>
+    public long RateAt { get; init; }
 }
 
 /// <summary>一个族的探测规格：请求形状 + 响应体内容指纹。Needles 为 null 表示该族没有可比对的内容。</summary>
 internal sealed record ProbeSpec(HttpRule Rule, string RangeHeader, string[] Needles);
 
+/// <summary>一次已经建好的 TCP 连接（零应用层字节）+ 建连耗时。</summary>
+public sealed class DialedTcp
+{
+    public string Ip { get; init; }
+    public TcpClient Tcp { get; init; }
+    public int TcpMs { get; init; }
+}
+
 /// <summary>
 /// 单 IP 四段式探测：TCP 连接 → TLS 握手（带正确 SNI）→ HTTP 状态行 → 响应体内容校验。
 ///
-/// 为什么状态行还不够：200 只说明“对面愿意按 HTTP 应答”，不代表真能拿到内容。
-/// 假边缘、半死的 CDN 节点、被中间设备劫持的连接都能先给一个漂亮的状态行再断流。
-/// 所以最后一段会真的把首页前 2KB（或 API 的一小段 JSON）读下来核对内容指纹，
-/// 只有指纹命中才算“这个 IP 现在确实能替我下载东西”。
+/// 1.0.13 起与 Linux 1.0.12 / macOS 1.0.13 / Android 1.0.20 对齐：
+///  - 两阶段：先只做 TCP 建连（DialAsync），再把这条连接交给 ProbeConnAsync 做 TLS/HTTP，
+///    测速与校验共用同一条连接，不再重开一次 TCP+TLS；
+///  - 指纹读取 1024 字节；
+///  - 结果带 VerifiedAt / RateAt，供轮换复验与测速缓存使用。
 ///
 /// 反封锁措施（每台机器每天要跑上百次，必须像个正常浏览器）：
 ///   1. 请求头是完整的桌面 Chrome 头（UA / Accept / Accept-Language），不是自定义客户端标识；
-///      自定义 UA 和空 UA 一样容易被 CDN 归入“非浏览器流量”。
-///   2. 显式 Accept-Encoding: identity —— 不要压缩体，否则读到的字节没法做文本核对。
-///   3. 首页带 Range: bytes=0-2047，只取前 2KB：既不下载几百 KB 的全量 HTML，
-///      又能拿到首字节内容；服务端忽略 Range 时读满 2KB 就主动断开。
-///   4. API 族打 /rate_limit：GitHub 明确该端点不计入速率限制配额。原先把探测打在
-///      /meta 上，未认证配额只有 60 次/小时，几分钟就会被 403 干净。
-///   5. 不发送 Cookie / Referer，一个 IP 一次探测只发一个请求，不做多路径抓取；
-///      同一 IP 结论缓存 60 秒、失败拉黑 15 分钟，实际频率远低于任何阈值。
+///   2. 显式 Accept-Encoding: identity —— 不要压缩体，否则读到的字节没法做文本核对；
+///   3. 首页带 Range: bytes=0-1023，只取前 1KB；服务端忽略 Range 时读满 1KB 就主动断开；
+///   4. API 族打 /rate_limit（不计入速率限制配额）；
+///   5. 不发送 Cookie / Referer，一个 IP 一次探测只发一个请求。
 /// </summary>
 public sealed class Prober
 {
@@ -59,8 +70,8 @@ public sealed class Prober
 
     private const string AcceptLanguage = "zh-CN,zh;q=0.9,en;q=0.8";
 
-    /// <summary>首页只取前 2KB：够核对 DOCTYPE，又不会变成“下载整个首页”。</summary>
-    private const int BodyCap = 2048;
+    /// <summary>首页只取前 1KB：指纹都在响应体最开头（&lt;!DOCTYPE / &lt;html / "resources"），够核对又省一半正文。</summary>
+    private const int BodyCap = 1024;
 
     /// <summary>读 body 的独立小预算：读不到就降级，不让它拖垮整次探测。</summary>
     private const int BodyReadMs = 400;
@@ -68,31 +79,48 @@ public sealed class Prober
     /// <summary>定量测速时给 body 的预算：32KB 在 1Mbps 上也要 260ms，400ms 会误判。</summary>
     private const int RateReadMs = 1200;
 
-    public async Task<ProbeResult> ProbeAsync(
+    private const int ConnectTimeoutMs = 2000;
+    private const int ReadTimeoutMs = 2500;
+
+    /// <summary>第一段：只做 TCP 建连，把连接与耗时交回调用方（零应用层字节）。</summary>
+    public async Task<DialedTcp> DialAsync(string ip, int connectTimeoutMs = ConnectTimeoutMs, CancellationToken ct = default)
+    {
+        if (!IPAddress.TryParse(ip, out var addr)) return null;
+        var sw = Stopwatch.StartNew();
+        var tcp = new TcpClient { NoDelay = true };
+        try
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            cts.CancelAfter(connectTimeoutMs);
+            await tcp.ConnectAsync(addr, 443, cts.Token);
+            return new DialedTcp { Ip = ip, Tcp = tcp, TcpMs = (int)sw.ElapsedMilliseconds };
+        }
+        catch
+        {
+            try { tcp.Dispose(); } catch { }
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 第二段：在调用方已建好的 TCP 连接上继续 TLS(SNI=host) + 族级 HTTP 校验。
+    /// rateBytes &gt; 0 时这一次读取同时充当定量测速（不再另开连接、不再重复下载）。
+    /// 连接由本方法负责关闭。
+    /// </summary>
+    public async Task<ProbeResult> ProbeConnAsync(
         string host,
         string ip,
         Family family,
-        int connectTimeoutMs = 2000,
-        int readTimeoutMs = 2500,
+        TcpClient tcp,
+        int tcpMs,
         int rateBytes = 0,
+        int readTimeoutMs = ReadTimeoutMs,
         CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
-        TcpClient tcp = null;
         SslStream ssl = null;
         try
         {
-            if (!IPAddress.TryParse(ip, out var addr)) return null;
-
-            tcp = new TcpClient { NoDelay = true };
-            using (var cts = CancellationTokenSource.CreateLinkedTokenSource(ct))
-            {
-                cts.CancelAfter(connectTimeoutMs);
-                await tcp.ConnectAsync(addr, 443, cts.Token);
-            }
-            var tcpMs = (int)sw.ElapsedMilliseconds;
-
-            sw.Restart();
+            var sw = Stopwatch.StartNew();
             ssl = new SslStream(tcp.GetStream(), false, ValidateCertificate);
             var options = new SslClientAuthenticationOptions
             {
@@ -111,16 +139,20 @@ public sealed class Prober
             int? code = null;
             var verified = false;
             var rateKbps = 0;
+            var rateAt = 0L;
             var spec = SpecOf(family);
             if (spec != null)
             {
                 // rateBytes > 0 表示这一轮是“定量测速”：多读一些字节，用实测吞吐排序。
-                // 2KB 太少，跨不过 TCP 慢启动，读出来的只能算 RTT 的代理，不能当带宽。
                 var cap = rateBytes > 0 ? rateBytes : BodyCap;
                 var readMs = rateBytes > 0 ? RateReadMs : BodyReadMs;
                 var result = await HttpCheckAsync(ssl, host, spec, readTimeoutMs, cap, readMs, ct);
                 code = result.Code;
-                if (result.Bytes > 0 && result.Ms > 0) rateKbps = (int)(result.Bytes * 8L / result.Ms);
+                if (result.Bytes > 0 && result.Ms > 0)
+                {
+                    rateKbps = (int)(result.Bytes * 8L / result.Ms);
+                    if (rateBytes > 0) rateAt = Now;
+                }
 
                 // 拿到明确错误状态 → 假边缘，直接淘汰
                 if (code.HasValue && !spec.Rule.Accept(code.Value)) return null;
@@ -131,13 +163,21 @@ public sealed class Prober
                     verified = spec.Needles == null || ContainsAny(result.Body, spec.Needles);
                 }
 
-                // 证书必须"是给这个域名的"：只验链会被装根证书的企业/运营商代理骗过去，
-                // 内容指纹能拦网页，却拦不住 API 的 JSON。核 SAN 不花流量。
+                // 证书必须"是给这个域名的"：只验链会被装根证书的企业/运营商代理骗过去。
                 if (verified && !SanMatchesHost(ssl, host)) verified = false;
                 // code == null 表示连状态行都没读到（超时/对端不按 HTTP 应答）→ 降级为 TLS 可用
             }
 
-            return new ProbeResult(ip, tcpMs, tlsMs, code) { Verified = verified, RateKbps = rateKbps };
+            var now = Now;
+            var verifiedAt = verified ? now
+                : (spec == null && code == null ? now : 0L);
+            return new ProbeResult(ip, tcpMs, tlsMs, code)
+            {
+                Verified = verified,
+                RateKbps = rateKbps,
+                VerifiedAt = verifiedAt,
+                RateAt = rateAt,
+            };
         }
         catch
         {
@@ -150,21 +190,32 @@ public sealed class Prober
         }
     }
 
-    /// <summary>
-    /// 证书链必须验通，但不校验“证书里的域名是否等于连接的地址”。
-    /// 因为我们连的是 IP、用 host 做 SNI，域名不匹配是预期行为；
-    /// 真正的域名校验由用户的浏览器/客户端完成，本程序从不参与 TLS。
-    /// </summary>
-    /// <summary>
-    /// 证书的 SAN 是否包含目标域名（支持 *. 一级通配）。
-    /// 拿不到证书时返回 true：没有证据说它不对，就不该因此降级——这条只用来"发现"可疑连接。
-    /// </summary>
+    /// <summary>单连接版探测（两阶段之外的便捷入口）。</summary>
+    public async Task<ProbeResult> ProbeAsync(
+        string host,
+        string ip,
+        Family family,
+        int connectTimeoutMs = ConnectTimeoutMs,
+        int readTimeoutMs = ReadTimeoutMs,
+        int rateBytes = 0,
+        CancellationToken ct = default)
+    {
+        var d = await DialAsync(ip, connectTimeoutMs, ct);
+        if (d == null) return null;
+        return await ProbeConnAsync(host, ip, family, d.Tcp, d.TcpMs, rateBytes, readTimeoutMs, ct);
+    }
+
     /// <summary>这一族有没有内容指纹（有才可能"坐实"；RAW/ASSETS/PAGES 只验 TLS）。</summary>
     public static bool CanConfirm(Family family)
     {
         var spec = SpecOf(family);
         return spec?.Needles != null && spec.Needles.Length > 0;
     }
+
+    /// <summary>这一族有没有 HTTP 校验（RAW/ASSETS/PAGES 跳过 HTTP，只看 TLS+SAN）。</summary>
+    public static bool HasHttpRule(Family family) => SpecOf(family) != null;
+
+    private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     private static bool SanMatchesHost(SslStream ssl, string host)
     {
@@ -238,8 +289,8 @@ public sealed class Prober
         switch (family)
         {
             case Family.Web:
-                // 首页前 2KB：GitHub 首页一定以 DOCTYPE 开头，由 CDN 直出，没有 JS 外壳兜底
-                return new ProbeSpec(Domains.RuleOf(Family.Web), "bytes=0-2047", new[] { "<!DOCTYPE", "<html" });
+                // 首页前 1KB：GitHub 首页一定以 DOCTYPE 开头，由 CDN 直出，没有 JS 外壳兜底
+                return new ProbeSpec(Domains.RuleOf(Family.Web), "bytes=0-1023", new[] { "<!DOCTYPE", "<html" });
 
             case Family.Api:
                 // /rate_limit 不计入速率配额（官方文档明示），是唯一能反复打的免费端点
@@ -266,11 +317,11 @@ public sealed class Prober
         return false;
     }
 
-    /// <summary>Code=状态码；Head=前 2KB 文本（做指纹）；Bytes/Ms=这一轮实际读到的字节数与耗时。</summary>
+    /// <summary>Code=状态码；Head=前 1KB 文本（做指纹）；Bytes/Ms=这一轮实际读到的字节数与耗时。</summary>
     private readonly record struct HttpProbe(int? Code, string Body, int Bytes, int Ms);
 
     /// <summary>
-    /// 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 BodyCap 字节。
+    /// 发一次最小请求：读状态行 → 状态可接受时跳过响应头 → 最多读 bodyCap 字节。
     /// 任何一步读不到都返回空状态码（调用方按“降级”处理，不否决）。
     /// </summary>
     private static async Task<HttpProbe> HttpCheckAsync(
@@ -325,7 +376,6 @@ public sealed class Prober
             received += headerBytes;
 
             // 读到 bodyCap 字节或 bodyReadMs 用完就放手（服务端忽略 Range 时也不会拖全量）。
-            // 同时统计“字节数 / 耗时”，这就是这一轮的实测吞吐。
             using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             bodyCts.CancelAfter(bodyReadMs);
             var swRate = Stopwatch.StartNew();
