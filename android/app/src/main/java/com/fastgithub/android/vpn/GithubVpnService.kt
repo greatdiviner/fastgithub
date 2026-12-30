@@ -19,6 +19,7 @@ import com.fastgithub.android.dns.Accelerator
 import com.fastgithub.android.dns.DnsCodec
 import com.fastgithub.android.core.WarmScheduler
 import com.fastgithub.android.core.HealthStats
+import com.fastgithub.android.core.Profiles
 import com.fastgithub.android.core.TrafficMeter
 import com.fastgithub.android.net.NetMonitor
 import com.fastgithub.android.ui.MainActivity
