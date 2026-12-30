@@ -20,6 +20,7 @@ public static class HealthStats
     private static long _rounds;
     private static long _served;
     private static long _prefOk;
+    private static int _streak;
     private static long _lastSaved;
     private static long _lastSaveAt;
 
@@ -66,6 +67,9 @@ public static class HealthStats
         lock (Gate)
         {
             _rounds++;
+            // 连续健康轮次：搜下去只为决定"要不要把预热节奏放宽一倍"，
+            // 任何一次失败（首选没坐实/整轮全灭）立刻清零，绝不让降频延迟故障发现。
+            if (served && preferredOk) _streak++; else _streak = 0;
             if (served)
             {
                 _served++;
@@ -81,6 +85,9 @@ public static class HealthStats
         }
         if (save) Persist();
     }
+
+    /// <summary>连续多少轮"首选坐实"。WarmScheduler 用它决定是否放宽活跃期节奏。</summary>
+    public static int HealthyStreak { get { lock (Gate) return _streak; } }
 
     public static long Rounds { get { lock (Gate) return _rounds; } }
     public static long Served { get { lock (Gate) return _served; } }
@@ -109,6 +116,7 @@ public static class HealthStats
             _rounds = 0;
             _served = 0;
             _prefOk = 0;
+            _streak = 0;
             _lastSaved = 0;
             _lastSaveAt = Environment.TickCount64;
         }

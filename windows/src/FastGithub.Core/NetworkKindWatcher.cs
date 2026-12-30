@@ -57,5 +57,10 @@ public static class NetworkKindWatcher
         {
             Profiles.Log($"网络变为{(profile == Profile.Lean ? "计费" : "不限量")}（{label}），探测切到{Profiles.LabelOf(profile)}档");
         }
+        else if (Profiles.ForceLean && profile == Profile.Standard)
+        {
+            // 用户钉了"强制省流量"：网络判成不限量也不切回去，但要让他知道为什么没切。
+            Profiles.Log($"网络变为不限量（{label}），但已强制省流量档，保持省流量档");
+        }
     }
 }

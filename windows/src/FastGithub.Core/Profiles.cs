@@ -21,6 +21,19 @@ public static class Profiles
 
     public static bool IsLean => _current == Profile.Lean;
 
+    /// <summary>
+    /// 用户手动"强制省流量"：钉死在省流量档，网络监听判成不限量也不切回去。
+    /// 存在的理由：桌面端判不出蜂窝，手机热点 / 5G CPE / 某些运营商 APN 会被当成 WiFi 走标准档，
+    /// 那种场景下自动判档是错的，只能让用户自己钉住。
+    /// </summary>
+    public static bool ForceLean { get; private set; }
+
+    public static void SetForceLean(bool on)
+    {
+        ForceLean = on;
+        if (on) Set(Profile.Lean);
+    }
+
     public static string LabelOf(Profile p) => p == Profile.Lean ? "省流量" : "标准";
 
     /// <summary>切档位时的日志出口（MainForm 启动时接上 AppLog）。</summary>
@@ -71,9 +84,25 @@ public static class Profiles
     /// <summary>已坐实数量达到这个数就认为池子够用：探索降到隔轮 1 个，把流量省下来。</summary>
     public const int DiscoverHealthy = 6;
 
-    /// <summary>切换档位；返回是否真的变了。</summary>
+    /// <summary>
+    /// 冷启动第一批探几个：整池 24 个全探一遍是纯浪费——DNS 一次只回 6 条，
+    /// 探到 6 条坐实就够用了，剩下的等后续几轮探索慢慢补。标准 8 / 省流量 4。
+    /// </summary>
+    public static int ColdStartBatch => IsLean ? 4 : 8;
+
+    /// <summary>
+    /// 只做 TLS+SAN 校验的族（RAW / ASSETS / PAGES / HEAD 类）没有内容指纹可比，
+    /// 结论衰减更慢，复验周期按 2 倍算——省下来的是每轮几条 TLS 握手。
+    /// </summary>
+    public static int ConfirmTtlFor(bool hasHttpRule) => hasHttpRule ? ConfirmTtlMs : ConfirmTtlMs * 2;
+
+    /// <summary>连续这么多轮"首选坐实"之后，活跃期节奏放宽一倍；任何一次失败立刻回到原节奏。</summary>
+    public const int HealthyRoundsBeforeSlowdown = 3;
+
+    /// <summary>切换档位；返回是否真的变了。强制省流量期间忽略标准档请求。</summary>
     public static bool Set(Profile p)
     {
+        if (ForceLean && p == Profile.Standard) return false;
         if (_current == p) return false;
         _current = p;
         return true;
