@@ -71,6 +71,33 @@ func (p *Prober) Probe(ctx context.Context, host string, ip net.IP, fam Family) 
 //
 // 为什么要单独一轮：2KB 跨不过 TCP 慢启动，读出来的"速率"只是 RTT 的代理，
 // 不能当带宽用；真要区分"谁下载快"，必须多读一些。
+// sanMatchesHost 证书的 SAN 是否包含目标域名（支持 *. 一级通配）。
+// 拿不到证书时返回 true：没有证据说它不对，就不该因此降级——这条只用来"发现"可疑连接。
+func sanMatchesHost(c *tls.Conn, host string) bool {
+	cs := c.ConnectionState()
+	if len(cs.PeerCertificates) == 0 {
+		return true
+	}
+	cert := cs.PeerCertificates[0]
+	target := strings.ToLower(host)
+	if len(cert.DNSNames) == 0 {
+		return true
+	}
+	for _, v := range cert.DNSNames {
+		name := strings.ToLower(v)
+		if name == target {
+			return true
+		}
+		if strings.HasPrefix(name, "*.") {
+			suffix := name[1:] // ".github.com"
+			if strings.HasSuffix(target, suffix) && strings.Index(target, ".") == len(target)-len(suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (p *Prober) ProbeRate(ctx context.Context, host string, ip net.IP, fam Family, rateBytes int) *Result {
 	return p.probeWith(ctx, host, ip, fam, rateBytes)
 }
@@ -134,6 +161,11 @@ func (p *Prober) probeWith(ctx context.Context, host string, ip net.IP, fam Fami
 				// 没有内容指纹的族（HEAD/POST）状态行通过即算坐实
 				res.Verified = len(rule.Needles) == 0 || containsAny(body, rule.Needles)
 			}
+			// 证书必须"是给这个域名的"：只验链会被装根证书的企业/运营商代理骗过去，
+			// 内容指纹能拦网页，却拦不住 API 的 JSON。核 SAN 不花流量。
+			if res.Verified && !sanMatchesHost(tlsConn, host) {
+				res.Verified = false
+			}
 		}
 	}
 	tlsConn.Close()
@@ -151,6 +183,11 @@ func (p *Prober) probeWith(ctx context.Context, host string, ip net.IP, fam Fami
 // 才是"这个 IP 现在确实能替我下载东西"。
 func httpCheck(c *tls.Conn, host string, rule Rule, capBytes int, readMs time.Duration) (int, []byte, int, int64, error) {
 	c.SetDeadline(time.Now().Add(httpTimeout))
+
+	// 这一轮真实收发的字节数：任何早退都要计入——请求发出去，流量就已经花掉了，
+	// 不能因为探测失败就不算账。
+	var sent, received int
+	defer func() { Traffic.Add(int64(sent + received)) }()
 
 	path := rule.Path
 	if path == "" {
@@ -183,16 +220,21 @@ func httpCheck(c *tls.Conn, host string, rule Rule, capBytes int, readMs time.Du
 	sb.WriteString("\r\n")
 	sb.WriteString(rule.Body)
 
-	if _, err := io.WriteString(c, sb.String()); err != nil {
+	req := sb.String()
+	if _, err := io.WriteString(c, req); err != nil {
+		sent += len(req)
 		return 0, nil, 0, 0, err
 	}
+	sent += len(req)
 
 	// 用带缓冲的 reader：状态行之后还要继续读响应头和 body，从裸 conn 读会丢缓冲里的字节。
 	br := bufio.NewReaderSize(c, 4096)
 	line, err := br.ReadString('\n')
 	if err != nil {
+		received += len(line)
 		return 0, nil, 0, 0, err
 	}
+	received += len(line)
 	if len(line) > 1024 {
 		return 0, nil, 0, 0, fmt.Errorf("status line too long: %d", len(line))
 	}
@@ -213,6 +255,7 @@ func httpCheck(c *tls.Conn, host string, rule Rule, capBytes int, readMs time.Du
 	// 跳过响应头（找到空行）
 	for i := 0; i < 256; i++ {
 		h, err := br.ReadString('\n')
+		received += len(h)
 		if err != nil {
 			return code, nil, 0, 0, nil
 		}
@@ -251,6 +294,7 @@ func httpCheck(c *tls.Conn, host string, rule Rule, capBytes int, readMs time.Du
 	if ms <= 0 {
 		ms = 1
 	}
+	received += total
 	return code, head, total, ms, nil
 }
 
