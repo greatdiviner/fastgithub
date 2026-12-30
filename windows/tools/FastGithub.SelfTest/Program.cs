@@ -35,7 +35,7 @@ Check("DNS 编解码：A 查询 → 2 条 A 应答往返一致", () =>
     if (q.Name != "github.com" || q.QType != DnsCodec.TypeA) return Task.FromResult(false);
 
     var ips = new[] { "140.82.112.3", "20.205.243.166" };
-    var resp = DnsCodec.BuildResponse(q, ips.Select(DnsCodec.IpToBytes).ToList(), 60);
+    var resp = DnsCodec.BuildResponse(q, ips.Select(ip => DnsCodec.IpToBytes(ip)).ToList(), 60);
 
     var answers = DnsCodec.ParseAAnswers(resp);
     var ancount = DnsCodec.U16(resp, 6);   // ANCOUNT
@@ -43,13 +43,41 @@ Check("DNS 编解码：A 查询 → 2 条 A 应答往返一致", () =>
         && answers[0] == ips[0] && answers[1] == ips[1]);
 });
 
-Check("DNS 编解码：AAAA 查询必须回 NODATA（ANCOUNT=0）", () =>
+Check("DNS 编解码：AAAA 查询回 16 字节 rdata，且不把 v4 塞进 AAAA", () =>
 {
     var queryBytes = DnsCodec.BuildDohQuery("github.com", DnsCodec.TypeAAAA);
     var q = DnsCodec.ParseQuery(queryBytes);
-    // 即使传了 IP，qtype 不是 A 也应该一条都不填
-    var resp = DnsCodec.BuildResponse(q, new List<byte[]> { new byte[] { 1, 2, 3, 4 } }, 60);
-    return Task.FromResult(DnsCodec.U16(resp, 6) == 0 && resp.Length == 12 + q.QuestionBytes.Length + 11);
+    // 只传 v4 → NODATA
+    var bad = DnsCodec.BuildResponse(q, new List<byte[]> { new byte[] { 1, 2, 3, 4 } }, 60);
+    var nodata = DnsCodec.U16(bad, 6) == 0 && bad.Length == 12 + q.QuestionBytes.Length + 11;
+
+    // 传 v6 → 1 条 AAAA，rdata 16 字节，可解析回来
+    var b16 = DnsCodec.IpToBytes("2606:4700:4700::1111", DnsCodec.TypeAAAA);
+    var resp = DnsCodec.BuildResponse(q, new List<byte[]> { b16 }, 60);
+    var parsed = DnsCodec.ParseAnswers(resp, DnsCodec.TypeAAAA);
+    var ok = b16 != null && b16.Length == 16
+        && DnsCodec.U16(resp, 6) == 1
+        && DnsCodec.U16(resp, 12 + q.QuestionBytes.Length + 2) == DnsCodec.TypeAAAA
+        && DnsCodec.U16(resp, 12 + q.QuestionBytes.Length + 10) == 16
+        && parsed.Count == 1 && parsed[0].Contains(':');
+    return Task.FromResult(nodata && ok);
+});
+
+Check("1.0.13 纯函数：/24 轮转、自适应预算、IPv6 过滤", () =>
+{
+    var rot = Accelerator.DiversifyAnswers(new List<string> { "1.1.1.1", "1.1.1.2", "2.2.2.1", "3.3.3.1" });
+    var rotOk = rot.SequenceEqual(new[] { "1.1.1.1", "2.2.2.1", "3.3.3.1", "1.1.1.2" });
+    var budOk = Profiles.AdaptiveBudget(900, 30) == 900
+        && Profiles.AdaptiveBudget(900, 250) == 1150
+        && Profiles.AdaptiveBudget(900, 2000) == 2500;
+    var v6Ok = Accelerator.IsGlobalV6("2606:4700:4700::1111")
+        && !Accelerator.IsGlobalV6("140.82.112.3")
+        && !Accelerator.IsGlobalV6("::1")
+        && !Accelerator.IsGlobalV6("fe80::1")
+        && !Accelerator.IsGlobalV6("fc00::1")
+        && !Accelerator.IsGlobalV6("fd12:3456::1")
+        && !Accelerator.IsGlobalV6("ff02::1");
+    return Task.FromResult(rotOk && budOk && v6Ok);
 });
 
 Check("DNS 编解码：畸形报文必须抛 DnsFormatException 而不是越界", () =>
@@ -182,7 +210,7 @@ Check("端到端：DnsGateway + 本地 DNS 服务器 → 选路 → 应答真实
     var (g2, _, ms2) = await Ask("github.com", DnsCodec.TypeA);
     Console.WriteLine($"      第二次（缓存）{string.Join(",", g2)}  用时 {ms2} ms");
 
-    // 3) AAAA：必须 NODATA（ANCOUNT=0），不能把 v4 地址当 v6 塞回去
+    // 3) AAAA：有实测坐实的 v6 才回 AAAA，否则必须 NODATA（不能把 v4 当 v6 塞回去）
     var (g3, raw3, _) = await Ask("github.com", DnsCodec.TypeAAAA);
     var aaaaNodata = DnsCodec.U16(raw3, 6) == 0;
 
@@ -190,7 +218,7 @@ Check("端到端：DnsGateway + 本地 DNS 服务器 → 选路 → 应答真实
     var (g4, _, ms4) = await Ask("www.baidu.com", DnsCodec.TypeA);
     Console.WriteLine($"      www.baidu.com（转发）→ {string.Join(",", g4)}  用时 {ms4} ms");
 
-    return idOk && g1.Count is >= 1 and <= 2 && g2.Count >= 1 && aaaaNodata && g4.Count >= 1;
+    return idOk && g1.Count >= 1 && g2.Count >= 1 && aaaaNodata && g4.Count >= 1;
 });
 
 Check("端到端：非 GitHub 域名走 handler 的 null 分支（= 应交给上游转发）", () =>
