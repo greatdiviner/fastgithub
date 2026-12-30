@@ -87,18 +87,29 @@ func (b *Bypass) SetServers(servers []string) {
 
 // LookupHost 用真实上游解析域名，返回 IPv4 列表。
 func (b *Bypass) LookupHost(ctx context.Context, host string) ([]net.IP, error) {
+	return b.LookupHostType(ctx, host, TypeA)
+}
+
+// LookupHostType 按记录类型取地址：A 只留 v4，AAAA 只留 v6（其它一律丢弃）。
+func (b *Bypass) LookupHostType(ctx context.Context, host string, qtype uint16) ([]net.IP, error) {
 	addrs, err := b.res.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}
 	out := make([]net.IP, 0, len(addrs))
 	for _, a := range addrs {
+		if qtype == TypeAAAA {
+			if a.IP.To4() == nil && a.IP.To16() != nil {
+				out = append(out, a.IP.To16())
+			}
+			continue
+		}
 		if v4 := a.IP.To4(); v4 != nil {
 			out = append(out, v4)
 		}
 	}
 	if len(out) == 0 {
-		return nil, errors.New("no ipv4 address")
+		return nil, errors.New("no address for requested type")
 	}
 	return out, nil
 }

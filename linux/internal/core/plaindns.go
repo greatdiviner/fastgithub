@@ -34,13 +34,18 @@ func NewPlainDns() *PlainDns {
 
 // Query 并发问多家，返回 A 记录并集（失败的那一路直接忽略）。
 func (p *PlainDns) Query(ctx context.Context, host string) []net.IP {
-	msg := BuildQuery(host, TypeA, 1232)
+	return p.QueryType(ctx, host, TypeA)
+}
+
+// QueryType 同理，可指定记录类型（AAAA 用于 IPv6 候选）。
+func (p *PlainDns) QueryType(ctx context.Context, host string, qtype uint16) []net.IP {
+	msg := BuildQuery(host, qtype, 1232)
 
 	type res struct{ ips []net.IP }
 	ch := make(chan res, len(p.servers))
 	for _, srv := range p.servers {
 		go func(srv string) {
-			ips, _ := p.queryOne(ctx, srv, msg)
+			ips, _ := p.queryOne(ctx, srv, msg, qtype)
 			ch <- res{ips}
 		}(srv)
 	}
@@ -61,7 +66,7 @@ func (p *PlainDns) Query(ctx context.Context, host string) []net.IP {
 	return out
 }
 
-func (p *PlainDns) queryOne(ctx context.Context, server string, msg []byte) ([]net.IP, error) {
+func (p *PlainDns) queryOne(ctx context.Context, server string, msg []byte, qtype uint16) ([]net.IP, error) {
 	d := net.Dialer{Timeout: p.timeout}
 	c, err := d.DialContext(ctx, "udp", server)
 	if err != nil {
@@ -80,5 +85,5 @@ func (p *PlainDns) queryOne(ctx context.Context, server string, msg []byte) ([]n
 	if rcode := ParseRCode(buf[:n]); rcode != 0 {
 		return nil, fmt.Errorf("%s: rcode %d", server, rcode)
 	}
-	return ParseAAnswers(buf[:n]), nil
+	return ParseAnswers(buf[:n], qtype), nil
 }
