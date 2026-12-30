@@ -406,7 +406,8 @@ class Accelerator(private val log: (String) -> Unit) {
         // ---- 轮换复验计划（1.0.19）----
         val now = System.currentTimeMillis()
         val prev = confirmed[host] ?: emptyList()
-        val confirmTtl = Profiles.confirmTtlMs
+        // 只验 TLS+SAN 的族（RAW / ASSETS / PAGES）没有内容指纹可比，结论衰减慢，复验周期按 2 倍算。
+        val confirmTtl = Profiles.confirmTtlFor(family.rule != null)
         val probeIPs = ArrayList<String>()
         val probed = HashSet<String>()
         val rateEligible = HashSet<String>()
@@ -425,8 +426,9 @@ class Accelerator(private val log: (String) -> Unit) {
         }
 
         if (prev.isEmpty()) {
-            // 冷启动：整池探一遍，与原行为一致
-            for (ip in usable) addProbe(ip, true)
+            // 冷启动：先只探第一批（标准 12 / 省流量 6）。DNS 一次只回 6 条，
+            // 探到 6 条坐实就够用；不够再补第二批，剩下的交给后续轮次的探索。
+            for (ip in usable.take(Profiles.coldStartBatch)) addProbe(ip, true)
         } else {
             // ① 首选 IP：每轮当场复验；仅当测速结论为空或过期才重新测速
             val p0 = prev[0]
@@ -472,6 +474,20 @@ class Accelerator(private val log: (String) -> Unit) {
 
         val results = probeAllRated(host, probeIPs, family, rateEligible).toMutableList()
         results.addAll(carried)
+
+        // 冷启动缺额补齐：第一批坐实不足 6 条时再补探第二批（最多补两波），
+        // 而不是一开始就把 24 个候选全探一遍。
+        if (prev.isEmpty()) {
+            var wave = 0
+            while (wave < 2 && results.count { trusted(it) } < Profiles.DISCOVER_HEALTHY) {
+                val next = usable.filter { it !in probed && !isBlacklisted(host, it) }
+                    .take(Profiles.coldStartBatch)
+                if (next.isEmpty()) break
+                probed.addAll(next)
+                results.addAll(probeAllRated(host, next, family, next.toSet()))
+                wave++
+            }
+        }
 
         // 本轮一条可信结论都没有（首选挂了 / 轮换全灭 / 冷启动全灭）→ 立即整池补探，
         // 与原行为一致，失败路径上的流量该花就花。
