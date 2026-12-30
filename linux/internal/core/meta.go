@@ -22,6 +22,9 @@ type GithubMeta struct {
 	mu     sync.Mutex
 	last   time.Time
 	loaded bool
+	// etag 是上一次 200 响应的 ETag：之后同步带 If-None-Match，网段没变时
+	// 服务端回 304（几十字节），省掉每 6 小时一次整包 JSON。
+	etag string
 }
 
 func NewGithubMeta(bypass *Bypass) *GithubMeta {
@@ -60,11 +63,27 @@ func (g *GithubMeta) Sync(ctx context.Context, pool *IpPool, force bool) error {
 	if err != nil {
 		return err
 	}
+	g.mu.Lock()
+	etag := g.etag
+	g.mu.Unlock()
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 	resp, err := g.bypass.HTTP().Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == 304 {
+		// 网段没变：只花了请求头 + 304 响应的几百字节
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		Traffic.Add(int64(metaReqOverhead + 200))
+		g.mu.Lock()
+		g.last = time.Now()
+		g.loaded = true
+		g.mu.Unlock()
+		return nil
+	}
 	if resp.StatusCode != 200 {
 		return errBadMeta(resp.StatusCode)
 	}
@@ -114,6 +133,7 @@ func (g *GithubMeta) Sync(ctx context.Context, pool *IpPool, force bool) error {
 	g.mu.Lock()
 	g.last = time.Now()
 	g.loaded = true
+	g.etag = resp.Header.Get("ETag")
 	g.mu.Unlock()
 	return nil
 }
