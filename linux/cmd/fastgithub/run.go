@@ -33,8 +33,10 @@ const (
 	defaultListen = "127.0.0.1:53"
 	answerTTL     = 60 // DNS 应答 TTL（秒），与内部缓存对齐
 	dnsBudget     = 900 * time.Millisecond
-	maxAnswers    = 2
-	upstreamWait  = 2 * time.Second
+	// 一次应答给几条 A 记录：4 条（已按 /24 错开）。
+	// 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
+	maxAnswers   = 4
+	upstreamWait = 2 * time.Second
 )
 
 // runForeground 是前台主循环。systemd 与手工 `sudo fastgithub run` 都走这里。
@@ -66,6 +68,13 @@ func runForeground(o runOptions) int {
 		}
 	}
 	log := core.NewLogger(500, o.verbose, io.MultiWriter(writers...))
+	core.ProfileLog = func(msg string) { log.Infof("%s", msg) }
+
+	// 探测流量统计：落盘到与 DNS 状态同一目录，进程重启（systemd 崩溃重启、升级）接着累加
+	core.Traffic.Load(filepath.Join(filepath.Dir(st.StatePath), "probe-traffic.json"))
+	core.Health.Load(filepath.Join(filepath.Dir(st.StatePath), "health.json"))
+	core.NetWatcher.Refresh(true)
+	log.Infof("探测流量统计：%s（当前 %s）", core.Traffic.Summary(), core.Traffic.NetworkName())
 
 	banner(log, o)
 
@@ -128,6 +137,8 @@ func runForeground(o runOptions) int {
 				CacheSize: accel.CacheSize(),
 				Total:     log.Total(),
 				Version:   version,
+				Traffic:   core.Traffic.Overview(),
+				Health:    core.Health.Overview(),
 			}
 		})
 		if err := ui.Start(o.web); err != nil {
@@ -272,10 +283,14 @@ func warmLoop(log *core.Logger, accel *core.Accelerator, stop <-chan struct{}) {
 			if interval != lastLogged {
 				lastLogged = interval
 				if interval == core.ActiveInterval() {
-					log.Infof("预热节奏：60 秒一轮（检测到 GitHub 请求）")
+					log.Infof("预热节奏：%s一轮（检测到 GitHub 请求，%s档）", core.WarmIntervalText(interval), core.ProfileLabel(core.CurrentProfile()))
 				} else {
 					log.Infof("空闲 %d 分钟，预热间隔放宽到 %s", int(idle.Minutes()), core.WarmIntervalText(interval))
 				}
+			}
+			// 过期补刷优先：只刷刚过期的那几个域名，比跑一整套预热域名省得多
+			if stale := accel.ConsumeStaleHosts(); len(stale) > 0 {
+				accel.RefreshHosts(stale)
 			}
 			if accel.ConsumeWarmRequest() || !now.Before(nextWarmAt) {
 				accel.RefreshWarm()
