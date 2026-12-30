@@ -109,6 +109,136 @@ class Accelerator(private val log: (String) -> Unit) {
     @Volatile
     var publicResolver: (suspend (String) -> List<String>)? = null
 
+    /** 系统解析器（AAAA）；与 v4 同一条真实上游，只换 qtype。 */
+    @Volatile
+    var systemResolver6: (suspend (String) -> List<String>)? = null
+
+    /** dig 式公共解析器（AAAA）。 */
+    @Volatile
+    var publicResolver6: (suspend (String) -> List<String>)? = null
+
+    // ---- IPv6 通道（Happy Eyeballs 的服务端一侧，1.0.20，对齐 Linux / macOS / Windows）----
+    // RFC 8305 的竞速在客户端：我们只需同时给出"探测坐实过"的 AAAA。
+    // ① 只回实测坐实的 v6（半段 v6 路由的网络里乱填 AAAA 反而更慢）；
+    // ② 按需探测，不进预热循环（没有 AAAA 查询就零流量）；一次最多 6 候选、每源配额 3；
+    // ③ 连续两轮全灭即全局熔断 30 分钟；换网立刻解除并清缓存。v6 不做 32KB 定量测速。
+    private data class V6Entry(val ips: List<String>, val at: Long, val ttl: Long)
+    private val v6Cache = ConcurrentHashMap<String, V6Entry>()
+    private val v6Locks = ConcurrentHashMap<String, Mutex>()
+    private val v6FuseLock = Any()
+    private var v6FuseUntil: Long = 0L
+    private var v6Fails: Int = 0
+
+    @Volatile
+    private var v6LastOk: Long = 0L
+
+    private fun v6Fused(now: Long = System.currentTimeMillis()): Boolean =
+        synchronized(v6FuseLock) { now < v6FuseUntil }
+
+    private fun noteV6OK() {
+        synchronized(v6FuseLock) {
+            v6Fails = 0
+            v6LastOk = System.currentTimeMillis()
+        }
+    }
+
+    private fun noteV6Miss() {
+        synchronized(v6FuseLock) {
+            v6Fails++
+            if (v6Fails >= V6_FUSE_FAILS && v6FuseUntil == 0L) {
+                v6FuseUntil = System.currentTimeMillis() + V6_FUSE_MS
+            }
+        }
+    }
+
+    private fun storeV6(host: String, ips: List<String>, ttl: Long) {
+        v6Cache[host] = V6Entry(ips, System.currentTimeMillis(), ttl)
+    }
+
+    /**
+     * 返回某域名实测可用的 v6 地址（最多 2 条，按"内容坐实 > 握手时延"排序）。
+     * 没有可用 v6、熔断中、非加速域名 → 空列表（上层回 NODATA，客户端自然退回 IPv4）。
+     */
+    suspend fun resolveAAAA(host: String): List<String> {
+        val family = Domains.familyOf(host) ?: return emptyList()
+        if (v6Fused()) return emptyList()
+        val now = System.currentTimeMillis()
+        val e = v6Cache[host]
+        if (e != null && now - e.at < e.ttl) return e.ips
+
+        val lock = v6Locks.getOrPut(host) { Mutex() }
+        if (!lock.tryLock()) {
+            return e?.ips ?: emptyList()
+        }
+        try {
+            return computeV6(host, family)
+        } finally {
+            lock.unlock()
+        }
+    }
+
+    /** 带预算版本：超时退回已有缓存（与 v4 的 resolveWithin 同语义）。 */
+    suspend fun resolveAAAAWithin(host: String, budgetMs: Long): List<String> {
+        val direct = withTimeoutOrNull(budgetMs) { resolveAAAA(host) }
+        if (!direct.isNullOrEmpty()) return direct
+        return v6Cache[host]?.ips ?: emptyList()
+    }
+
+    private suspend fun computeV6(host: String, family: Family): List<String> {
+        val (fromDoh, fromSys, fromPub) = coroutineScope {
+            val d = async { runCatching { doh.query(host, DnsCodec.TYPE_AAAA) }.getOrElse { emptyList() } }
+            val sy = async {
+                runCatching { systemResolver6?.invoke(host) ?: emptyList() }.getOrElse { emptyList() }
+            }
+            val pu = async {
+                runCatching { publicResolver6?.invoke(host) ?: emptyList() }.getOrElse { emptyList() }
+            }
+            Triple(d.await(), sy.await(), pu.await())
+        }
+
+        val cand = LinkedHashSet<String>()
+        fun push(list: List<String>, quota: Int) {
+            var n = 0
+            for (ip in list) {
+                if (n >= quota) break
+                if (!isGlobalV6(ip) || ip in cand) continue
+                cand.add(ip)
+                n++
+            }
+        }
+        push(fromDoh, V6_SOURCE_QUOTA)
+        push(fromSys, V6_SOURCE_QUOTA)
+        push(fromPub, V6_SOURCE_QUOTA)
+
+        val usable = cand.filter { !isBlacklisted(host, it) }.take(V6_MAX_CANDIDATES)
+        if (usable.isEmpty()) {
+            // 没有 AAAA 候选 ≠ 没有 v6 出口：不计熔断；负缓存 2 分钟（浏览器每连接都问 AAAA）
+            storeV6(host, emptyList(), V6_NEGATIVE_MS)
+            return emptyList()
+        }
+
+        val results = probeAllRated(host, usable, family, null)
+        val canConfirm = family.rule?.needles?.isNotEmpty() == true
+        fun ok(r: Prober.Result): Boolean =
+            if (canConfirm) r.verified else (r.httpCode != null || family.rule == null)
+        val alive = results.filter { ok(it) && it.scoreMs > 0 }
+        if (alive.isEmpty()) {
+            log("IPv6 全部不可达 $host（候选 ${usable.size} 条），本轮按无 v6 处理")
+            noteV6Miss()
+            storeV6(host, emptyList(), RETRY_TTL_MS)
+            return emptyList()
+        }
+        noteV6OK()
+        val ips = alive
+            .sortedWith(compareByDescending<Prober.Result> { it.verified }.thenBy { it.scoreMs })
+            .map { it.ip }
+            .distinct()
+            .take(V6_MAX_ANSWERS)
+        storeV6(host, ips, Profiles.ttlMs)
+        log("AAAA $host → ${ips.joinToString("/")}（${usable.size} 候选，${alive.count { it.verified }} 条坐实内容）")
+        return ips
+    }
+
     data class Entry(val ips: List<String>, val at: Long, val ttlMs: Long, val verified: Boolean = false)
 
     suspend fun resolve(host: String): List<String> {
@@ -519,6 +649,12 @@ class Accelerator(private val log: (String) -> Unit) {
         roundSeq.clear()
         latEwmaMs = 0.0
         clearPoolCacheFile()
+        // 新网络可能有 v6 出口：熔断与 v6 结论一并作废
+        v6Cache.clear()
+        synchronized(v6FuseLock) {
+            v6FuseUntil = 0L
+            v6Fails = 0
+        }
         log("网络变更，清空 IP 缓存与假边缘拉黑表")
     }
 
@@ -598,6 +734,14 @@ class Accelerator(private val log: (String) -> Unit) {
 
         /** 落盘可用池的过期时间：超过一天视为旧网络结论，不再加载。 */
         private const val POOL_CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
+
+        // ---- IPv6 通道参数（与 Go 两端逐项一致）----
+        private const val V6_SOURCE_QUOTA = 3
+        private const val V6_MAX_CANDIDATES = 6
+        private const val V6_MAX_ANSWERS = 2
+        private const val V6_FUSE_FAILS = 2
+        private const val V6_FUSE_MS = 30L * 60 * 1000
+        private const val V6_NEGATIVE_MS = 2L * 60 * 1000
     }
 }
 
@@ -637,4 +781,19 @@ internal fun diversifyAnswers(ips: List<String>): List<String> {
 internal fun subnet24(ip: String): String {
     val i = ip.lastIndexOf('.')
     return if (i > 0) ip.substring(0, i) else ip
+}
+
+
+/** 过滤掉不该出现在公网应答里的 v6 地址：只接受全球可路由的单播（剔掉链路本地 / ULA / 环回 / 组播）。 */
+internal fun isGlobalV6(ip: String): Boolean {
+    if (!ip.contains(':')) return false
+    val a = runCatching { java.net.InetAddress.getByName(ip) }.getOrNull() ?: return false
+    if (a !is java.net.Inet6Address) return false
+    if (a.isLoopbackAddress || a.isLinkLocalAddress || a.isSiteLocalAddress ||
+        a.isMulticastAddress || a.isAnyLocalAddress
+    ) return false
+    val b = a.address
+    if (b.size != 16) return false
+    if ((b[0].toInt() and 0xFE) == 0xFC) return false // fc00::/7 唯一本地地址
+    return true
 }
