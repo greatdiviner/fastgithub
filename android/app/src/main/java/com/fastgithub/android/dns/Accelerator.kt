@@ -3,6 +3,7 @@ package com.fastgithub.android.dns
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.core.Family
 import com.fastgithub.android.core.HealthStats
+import com.fastgithub.android.core.LogLevel
 import com.fastgithub.android.core.Profiles
 import com.fastgithub.android.core.WarmScheduler
 import com.fastgithub.android.probe.GithubMeta
@@ -26,16 +27,18 @@ import kotlin.math.roundToLong
 /**
  * 加速决策中枢：候选收集 → 并发探测 → 按族排名 → 缓存。
  *
- * 缓存策略：命中即返回；未命中时先做一次完整探测。TTL 内不重复探测，
- * 由服务侧 60 秒预热循环负责"快到期"的域名，因此真实查询几乎总是命中缓存。
+ * 缓存策略：命中即返回；未命中时先做一次完整探测。TTL 内不重复探测。
  *
- * 1.0.19 起（与 Linux 1.0.12 / macOS 1.0.13 同一套算法）：轮换复验。
- * 旧做法每轮到点就把整池 24 个候选全量重探、再给最快的 4 个各下一遍 32KB 测速；
- * 现在每轮只做三件事：① 首选 IP 当场复验一次；② 其余已坐实结论按 VerifiedAt 最老先排、
- * 预算内轮换复验，新鲜的直接沿用；③ 少量探索没坐实过的新候选（池子健康时隔轮才探 1 个）。
- * 本轮一条可信结论都没有时立刻整池补探——失败路径不省流量。
+ * 1.0.27 起的行为（这是用户最关心的那一条，也是"开着加速反而打不开"的根因修复）：
+ * **主域名一旦测出可用 IP 就锁定**。锁定期间不周期探测、不轮换复验、不补刷，
+ * DNS 一直回同一批 IP（连 TTL 都不再看）。解锁只有两个入口：换网（被动）、手动刷新（主动）。
+ * 旧逻辑每轮到点就复验并可能换首选，实测会把本来可用的 IP 换走、换到一条"握手能过、
+ * 下载半死"的地址——用户看到的就是网络明明是好的却打不开 GitHub。
  */
-class Accelerator(private val log: (String) -> Unit) {
+class Accelerator(
+    private val log: (String) -> Unit,
+    private val logColored: (String, LogLevel) -> Unit = { msg, _ -> log(msg) },
+) {
 
     private val doh = DohClient()
     private val prober = Prober()
@@ -45,6 +48,22 @@ class Accelerator(private val log: (String) -> Unit) {
     private val cache = ConcurrentHashMap<String, Entry>()
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val blacklist = ConcurrentHashMap<String, Long>()
+
+    // ---- 锁定（1.0.27）----
+    /** 主域名已锁定：网络没变就不再探测、不再切换，DNS 一直回同一批 IP。 */
+    @Volatile
+    private var locked: Boolean = false
+
+    @Volatile
+    private var lockedAt: Long = 0L
+
+    @Volatile
+    private var lockedIps: List<String> = emptyList()
+
+    private val lockGuard = Any()
+
+    /** 全量刷新串行化：换网、手动刷新、预热循环可能同时触发，并发跑两轮就是两倍流量。 */
+    private val refreshLock = Mutex()
 
     /**
      * 负缓存：这个域名刚刚探测过、确实一个能用的都没有。10 秒内不再重探。
@@ -129,6 +148,55 @@ class Accelerator(private val log: (String) -> Unit) {
         return true
     }
 
+    // ------------------------------------------------------------------ 锁定
+
+    /** 当前是否"已锁定、不再探测/切换"。预热循环据此决定跳不跳周期探测。 */
+    fun isLocked(): Boolean = locked
+
+    /** 锁定的时刻与钉住的 IP（日志与界面展示用）。 */
+    fun lockSnapshot(): Pair<Long, List<String>> = lockedAt to lockedIps
+
+    fun say(msg: String, level: LogLevel = LogLevel.NONE) {
+        if (level == LogLevel.NONE) log(msg) else logColored(msg, level)
+    }
+
+    /**
+     * 主域名拿到可用答案后调用：钉住这一轮结论，并打一条绿字。
+     *
+     * 只在"从未锁定 → 已锁定"这一刻打日志；之后每次查询都打就成了刷屏。
+     */
+    private fun noteMainChosen(ips: List<String>, trusted: Boolean) {
+        if (!trusted || ips.isEmpty()) return
+        val first = synchronized(lockGuard) {
+            val already = locked
+            locked = true
+            lockedAt = System.currentTimeMillis()
+            lockedIps = ips
+            !already
+        }
+        if (!first) return
+        say(
+            "已锁定主域名 ${Domains.MAIN_HOST} → ${ips.take(3).joinToString("/")}" +
+                "：网络不变不再探测/切换（换网或手动刷新才重新选路）",
+            LogLevel.GREEN,
+        )
+    }
+
+    /**
+     * 解锁并说明原因。清缓存与解锁必须一起做：只解锁不清缓存，
+     * 下一轮判断会沿用旧结论、等于没解锁。
+     */
+    private fun clearLock(reason: String) {
+        val was = synchronized(lockGuard) {
+            val w = locked
+            locked = false
+            lockedAt = 0L
+            lockedIps = emptyList()
+            w
+        }
+        if (was) log("解除锁定（$reason）：本网络重新选路")
+    }
+
     /** 底层网络真实的系统解析器。由 VPN 服务注入（见 GithubVpnService）。 */
     @Volatile
     var systemResolver: (suspend (String) -> List<String>)? = null
@@ -193,6 +261,8 @@ class Accelerator(private val log: (String) -> Unit) {
         val now = System.currentTimeMillis()
         val e = v6Cache[host]
         if (e != null && now - e.at < e.ttl) return e.ips
+        // 锁定期间 v6 也一样：已经坐实的地址原样给，不再重探（否则每 2 分钟就换一批 v6 地址）。
+        if (locked && e != null && e.ips.isNotEmpty()) return e.ips
 
         val lock = v6Locks.getOrPut(host) { Mutex() }
         if (!lock.tryLock()) {
@@ -272,6 +342,12 @@ class Accelerator(private val log: (String) -> Unit) {
     suspend fun resolve(host: String): List<String> {
         val family = Domains.familyOf(host) ?: return emptyList()
         val now = System.currentTimeMillis()
+        // 锁定期间：钉住的答案原样给出，无视 TTL，也不再探测。
+        // 这是"网络没变就不许换 IP"的执行点——TTL 到期只该影响"要不要重测"，而锁定期间的回答是"不重测"。
+        if (locked) {
+            val pinned = cache[host]
+            if (pinned != null && pinned.ips.isNotEmpty()) return pinned.ips
+        }
         val hit = cache[host]
         if (hit != null) {
             val age = now - hit.at
@@ -635,8 +711,12 @@ class Accelerator(private val log: (String) -> Unit) {
             val r0 = results.firstOrNull { it.ip == first }
             val preferredOk = r0 != null && (r0.verified || !canConfirm)
             HealthStats.recordRound(true, preferredOk)
-            log("$host → ${chosen.take(3).joinToString("/")}  [${results.size} 可用，本轮测 ${probeIPs.size}，$confirmText，$rateText$src$borrowText] mode=${Profiles.modeKey}")
+            // 主域名的最终选路结果用绿色：这是用户唯一真正关心的一行结论。
+            val result = "$host → ${chosen.take(3).joinToString("/")}  [${results.size} 可用，本轮测 ${probeIPs.size}，$confirmText，$rateText$src$borrowText] mode=${Profiles.modeKey}"
+            if (host == Domains.MAIN_HOST) say(result, LogLevel.GREEN) else say(result)
             log("  $host 来源：DoH ${fromDoh.size} / 系统 ${fromSystem.size} / 公共 ${fromPublic.size} / 池 ${pool.snapshot(family).size}")
+            // 主域名可用了 → 锁定：网络不变就不再重探、不再换 IP。
+            if (host == Domains.MAIN_HOST) noteMainChosen(chosen, hasTrusted)
         } else {
             // 记负缓存：10 秒内同类查询直接走"回退上游"，不再重探这一轮。
             negatives[host] = System.currentTimeMillis()
@@ -731,29 +811,68 @@ class Accelerator(private val log: (String) -> Unit) {
         if (throttleHits == 0) throttleUntil = 0L
     }
 
-    /** 服务侧循环调用：同步 meta（内部 6 小时节流）+ 强制刷新预热域名。 */
-    suspend fun refreshWarm() {
+    /**
+     * 跑一轮全量刷新：同步 meta（内部 6 小时节流）+ 强制探测预热域名（主域名在第一位）。
+     *
+     * [reason] 是这次刷新的由头（"启动" / "网络切换" / "手动刷新" / "预热"），只影响日志。
+     * 前后各画一条暗色分割线：日志流里一眼能看出"这一次刷新从哪开始、到哪结束、结果是什么"，
+     * 否则几条探测行混在别的日志里，根本分不清哪几条属于同一轮。
+     */
+    suspend fun refreshWarm(reason: String = "预热") = refreshLock.withLock { refreshLocked(reason) }
+
+    /**
+     * 换网 / 手动刷新专用：**在刷新锁内**先作废旧结论再探。
+     *
+     * 为什么不能在外面先 `invalidate` 再 `refreshWarm`：如果此刻刚好有一轮刷新在跑，
+     * 外面那次清缓存会把它的中间结论抹掉，而它又能把刚清掉的结论写回来，两边互相拆台。
+     * 放进同一把锁，语义就变成"这一轮从头开始"。
+     */
+    suspend fun refreshFromScratch(reason: String) = refreshLock.withLock {
+        invalidate(reason)
+        refreshLocked(reason)
+    }
+
+    private suspend fun refreshLocked(reason: String) {
+        val start = System.currentTimeMillis()
+        say("———————— 刷新开始（$reason）————————", LogLevel.DIM)
         meta.sync(pool)
         for (h in Profiles.warmHosts) {
             cache.remove(h)
             runCatching { resolve(h) }
         }
+        val elapsed = (System.currentTimeMillis() - start) / 1000.0
+        say(String.format("———————— 刷新结束（耗时 %.1fs）：%s ————————", elapsed, refreshSummary()), LogLevel.DIM)
+    }
+
+    /** 这一轮结束后主域名的状态（只进分割线，不另打彩色行）。 */
+    private fun refreshSummary(): String {
+        val ips = cache[Domains.MAIN_HOST]?.ips ?: emptyList()
+        if (ips.isEmpty()) return "主域名 ${Domains.MAIN_HOST} 暂无可用 IP，下一轮继续尝试"
+        val text = "主域名 ${Domains.MAIN_HOST} → ${ips.take(3).joinToString("/")}"
+        return if (locked) "$text 已锁定（换网或手动刷新才重新选路）" else "$text（未锁定，下一轮继续验证）"
     }
 
     /**
      * 只补刷指定域名（stale-while-revalidate 的后台那半）。
      * 不跑 [refreshWarm] 那一整套：过期的是这一个域名，没必要为它重探六个域名。
+     * 锁定期间直接跳过——补刷也是探测，锁定就不许探。
      */
     suspend fun refreshHosts(hosts: List<String>) {
-        if (hosts.isEmpty()) return
+        if (hosts.isEmpty() || locked) return
         for (h in hosts) {
             cache.remove(h)
             runCatching { resolve(h) }
         }
     }
 
-    /** 网络切换（WiFi ↔ 4G）后调用：所有旧测速结论都作废，落盘可用池一并清掉。 */
-    fun onNetworkChanged() {
+    /**
+     * 作废本网络上的全部选路结论，并解除锁定。[reason] 只用于日志。
+     *
+     * 换网与手动刷新要做的事完全一样（旧结论一文不值），只是由头不同，所以共用这一个入口：
+     * 清缓存 + 清拉黑表 + 清轮换账本 + 清限流压力闸与测速账本 + 清 v6 熔断。
+     */
+    fun invalidate(reason: String) {
+        clearLock(reason)
         cache.clear()
         blacklist.clear()
         negatives.clear()
@@ -773,8 +892,11 @@ class Accelerator(private val log: (String) -> Unit) {
             v6FuseUntil = 0L
             v6Fails = 0
         }
-        log("网络变更，清空 IP 缓存与假边缘拉黑表")
+        log("$reason，清空 IP 缓存与假边缘拉黑表")
     }
+
+    /** 网络切换（WiFi ↔ 4G / 换热点）后调用：旧选路全部作废（真正的重探见 [refreshFromScratch]）。 */
+    fun onNetworkChanged() = invalidate("网络变更")
 
     suspend fun syncMeta(force: Boolean = false) {
         meta.sync(pool, force)

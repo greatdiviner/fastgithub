@@ -11,6 +11,9 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.view.View
 import android.widget.ScrollView
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +25,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.fastgithub.android.R
 import com.fastgithub.android.core.AppState
 import com.fastgithub.android.core.LogFollow
+import com.fastgithub.android.core.LogLevel
 import com.fastgithub.android.core.HealthStats
 import com.fastgithub.android.core.Profiles
 import com.fastgithub.android.core.WarmScheduler
@@ -167,18 +171,22 @@ class MainActivity : AppCompatActivity() {
                 AppState.log("服务未运行，无法刷新 IP 池")
                 return@setOnClickListener
             }
-            AppState.log("手动刷新：清空缓存并重新测速")
+            // 锁定期间"手动刷新"是唯一的换选路入口：先解锁 + 清缓存，再重新探测。
+            // 探出可用 IP 后会重新锁定，之后又不动了。
+            AppState.log("手动刷新：解除锁定、清空缓存并重新探测")
             accel.noteDemand()
             lifecycleScope.launch {
-                accel.onNetworkChanged()
-                runCatching { accel.refreshWarm() }
+                runCatching { accel.refreshFromScratch("手动刷新") }
                     .onFailure { AppState.log("刷新失败：${it.message}") }
-                AppState.log("刷新完成，缓存域名数=${accel.cacheSize()}")
+                AppState.log(
+                    "刷新完成，缓存域名数=${accel.cacheSize()}" +
+                        if (accel.isLocked()) "，已重新锁定（网络不变不再切换）" else ""
+                )
             }
         }
 
         b.btnLogs.setOnClickListener {
-            val text = AppState.logs.value.joinToString("\n")
+            val text = AppState.logText()
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("FastGithub 日志", text))
             AppState.log("日志已复制到剪贴板（${text.lines().size} 行）")
@@ -303,14 +311,40 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderLogs(lines: List<String>) {
-        val text = lines.joinToString("\n")
+    private fun renderLogs(lines: List<AppState.Line>) {
+        val text = lines.joinToString("\n") { it.text }
         // 回前台时 repeatOnLifecycle 会重新收集 StateFlow，立刻重发同一份快照；
         // 内容没变就不要再 setText —— 那次重绘正是"滚动条跳回顶部"的来源之一。
         if (text == lastLogText) return
         lastLogText = text
-        b.tvLog.text = text
+        b.tvLog.text = colored(lines)
         if (logFollow.following) scrollLogToBottom()
+    }
+
+    /**
+     * 把日志行拼成一个带颜色的文本：只有 [LogLevel.GREEN] / [LogLevel.DIM] 的行套前景色，
+     * 其余保持布局里的默认色。用 Spannable 而不是给整块 TextView 上色——
+     * 上色的是"某几行"，不是整个日志区。
+     */
+    private fun colored(lines: List<AppState.Line>): CharSequence {
+        val sb = SpannableStringBuilder()
+        for ((i, line) in lines.withIndex()) {
+            if (i > 0) sb.append('\n')
+            val start = sb.length
+            sb.append(line.text)
+            val color = when (line.level) {
+                LogLevel.GREEN -> COLOR_GREEN
+                LogLevel.DIM -> COLOR_DIM
+                LogLevel.NONE -> null
+            }
+            if (color != null) {
+                sb.setSpan(
+                    ForegroundColorSpan(color), start, sb.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+        return sb
     }
 
     /**
@@ -390,5 +424,13 @@ class MainActivity : AppCompatActivity() {
             this, Manifest.permission.POST_NOTIFICATIONS
         ) == PackageManager.PERMISSION_GRANTED
         if (!granted) notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
+    private companion object {
+        /** 主域名选路结果用的绿：与状态行「已启用」同一个绿，视觉上统一。 */
+        val COLOR_GREEN = 0xFF7EE787.toInt()
+
+        /** 刷新分割线用的暗灰：明确但不抢眼。 */
+        val COLOR_DIM = 0xFF6E7681.toInt()
     }
 }

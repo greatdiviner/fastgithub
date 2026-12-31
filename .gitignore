@@ -1,9 +1,3 @@
-# ---- Windows 版 ----
-windows/**/bin/
-windows/**/obj/
-windows/publish/
-windows/src/FastGithub.App/app.ico   # 由 windows/tools/make_icon.py 生成
-
 # ---- Android 版 ----
 android/.gradle/
 android/build/

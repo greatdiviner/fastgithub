@@ -107,9 +107,17 @@ object Domains {
         return null
     }
 
-    /** 服务启动后主动预热的域名。 */
+    /**
+     * 主域名：用户真正要打开的那个站点。
+     *
+     * 它的选路结果是"锁定"的判据——主域名一旦测出可用 IP，只要网络没变就不再重探、
+     * 不再切换（见 [com.fastgithub.android.dns.Accelerator.isLocked]）。
+     */
+    const val MAIN_HOST = "github.com"
+
+    /** 服务启动 / 换网 / 手动刷新时主动探测的域名。主域名排第一。 */
     val warmHosts: List<String> = listOf(
-        "github.com",
+        MAIN_HOST,
         "api.github.com",
         "codeload.github.com",
         "raw.githubusercontent.com",

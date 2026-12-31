@@ -19,6 +19,7 @@ import com.fastgithub.android.dns.Accelerator
 import com.fastgithub.android.dns.DnsCodec
 import com.fastgithub.android.core.WarmScheduler
 import com.fastgithub.android.core.HealthStats
+import com.fastgithub.android.core.LogLevel
 import com.fastgithub.android.core.Profiles
 import com.fastgithub.android.core.TrafficMeter
 import com.fastgithub.android.net.NetMonitor
@@ -58,7 +59,7 @@ class GithubVpnService : VpnService() {
         // 先把累计流量读回来，再往后的一切探测才开始记账
         TrafficMeter.init(this)
         HealthStats.init(this)
-        accelerator = Accelerator { AppState.log(it) }
+        accelerator = Accelerator({ AppState.log(it) }, { msg, level -> AppState.log(msg, level) })
         // 上次坐实的可用池落盘：重启即秒开、省掉一轮冷启动探测（换网/停止服务会自动清）
         accelerator.setPoolCachePath(java.io.File(filesDir, "pool-cache.json").absolutePath)
         accelerator.setMetaEtagFile(java.io.File(filesDir, "meta-etag.txt"))
@@ -148,8 +149,27 @@ class GithubVpnService : VpnService() {
                 accelerator.syncMeta(force = true)
                 var nextWarmAt = 0L
                 var lastPaceKey = ""
+                var lockNoticeShown = false
+                var firstRound = true
                 while (isActive) {
                     val now = System.currentTimeMillis()
+                    // 已锁定：网络没变就一律不探、不补刷、不换 IP。
+                    // 这是"锁定后只能靠手动刷新改解析"的执行点——预热循环在这里直接跳过，
+                    // 而不是靠 TTL 之类的间接机制（那正是旧逻辑把可用 IP 换走的原因）。
+                    if (accelerator.isLocked()) {
+                        accelerator.consumeWarmRequest()
+                        if (!lockNoticeShown) {
+                            lockNoticeShown = true
+                            AppState.log(
+                                "已锁定：网络不变不再探测/切换（换网或点「刷新 IP 池」才重新选路）",
+                                LogLevel.DIM,
+                            )
+                        }
+                        firstRound = false
+                        delay(1000L)
+                        continue
+                    }
+                    lockNoticeShown = false
                     val idle = accelerator.idleMs(now)
                     val throttled = accelerator.isThrottled()
                     // 只在"档位/节奏/限流状态"真的变了时打一条：抖动每次都不一样，不能拿它当键
@@ -172,8 +192,9 @@ class GithubVpnService : VpnService() {
                     }
                     val due = accelerator.consumeWarmRequest() || now >= nextWarmAt
                     if (due) {
-                        runCatching { accelerator.refreshWarm() }
+                        runCatching { accelerator.refreshWarm(if (firstRound) "启动" else "预热") }
                             .onFailure { AppState.log("预热异常：${it.message}") }
+                        firstRound = false
                         nextWarmAt = System.currentTimeMillis() + interval
                     }
                     // 1 秒粒度检查：空闲退避时几乎空转（一次时钟比较），
@@ -184,15 +205,14 @@ class GithubVpnService : VpnService() {
         }
 
         // 换网（WiFi ↔ 蜂窝、换热点）后所有测速结论都作废：最优 IP 依附于当前出口。
-        // 正在用（3 分钟内有过查询）就立刻重测，换网后第一分钟体感最差；
-        // 后台空闲时只作废不烧流量，等下一个请求再叫醒预热循环。
+        // 这里**无论有没有人正在用都主动探一轮**——换网后主域名还能不能打开，是用户当场就要的答案；
+        // 探测出可用 IP 后主域名即锁定，之后不再周期探测（只有下一次换网或手动刷新才重新选路）。
         monitor = NetMonitor(this) {
-            AppState.log("网络变更，作废旧选路")
+            AppState.log("网络变更：作废旧选路，主动探测各域名（含主域名 ${Domains.MAIN_HOST}）")
             upstream.refresh()
-            accelerator.onNetworkChanged()
-            // 有人正在用才立刻重测；后台空闲时换网只作废、不烧流量，等下一个请求再叫醒。
-            if (accelerator.idleMs() < WarmScheduler.ACTIVE_WINDOW_MS) {
-                scope?.launch { runCatching { accelerator.refreshWarm() } }
+            scope?.launch {
+                runCatching { accelerator.refreshFromScratch("网络切换") }
+                    .onFailure { AppState.log("换网后探测失败：${it.message}") }
             }
         }.also { it.start() }
 
