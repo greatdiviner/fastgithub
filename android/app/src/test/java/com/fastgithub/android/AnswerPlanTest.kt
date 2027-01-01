@@ -87,4 +87,32 @@ class AnswerPlanTest {
         val out = AnswerPlan.fallback(ips("140.82.112.3"), ips(), ips("140.82.112.3"), ips(), ips())
         assertEquals(ips("140.82.112.3"), out)
     }
+
+    @Test
+    fun v6SubnetKeyIsSixtyFour() {
+        // 同一 /64 的两种写法必须归到同一段
+        assertEquals(
+            AnswerPlan.subnet24("2606:50c0:8000:0000:0000:0000:0000:0154"),
+            AnswerPlan.subnet24("2606:50c0:8000::154"),
+        )
+        // 不同 /64 必须分开
+        assertTrue(AnswerPlan.subnet24("2606:50c0:8000::1") != AnswerPlan.subnet24("2606:50c0:8001::1"))
+        // v4 仍是 /24
+        assertEquals("140.82.112", AnswerPlan.subnet24("140.82.112.3"))
+    }
+
+    @Test
+    fun v6AnswersCountSixtyFourSpread() {
+        val ips = ips("2606:50c0:8000::1", "2606:50c0:8000::2", "2606:50c0:8001::1", "2606:50c0:8002::1")
+        assertEquals(3, AnswerPlan.subnets(ips))
+    }
+
+    @Test
+    fun splitByFamilySeparatesAddresses() {
+        val (v4, v6) = AnswerPlan.splitByFamily(
+            ips("140.82.112.3", "2606:50c0:8000::154", "20.205.243.166"),
+        )
+        assertEquals(ips("140.82.112.3", "20.205.243.166"), v4)
+        assertEquals(ips("2606:50c0:8000::154"), v6)
+    }
 }

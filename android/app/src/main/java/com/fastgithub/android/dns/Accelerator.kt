@@ -272,37 +272,42 @@ class Accelerator(
     }
 
     /**
-     * 返回某域名实测可用的 v6 地址（最多 2 条，按"内容坐实 > 握手时延"排序）。
+     * 返回某域名实测可用的 v6 地址（按 v6 口径切片：默认 2 条，覆盖不足 2 个 /64 时放宽到 3；
+     * 排序与 v4 一致：内容坐实 > 实测吞吐 > 握手时延，再由 streak 与切片决定最终顺序）。
      * 没有可用 v6、熔断中、非加速域名 → 空列表（上层回 NODATA，客户端自然退回 IPv4）。
      */
-    suspend fun resolveAAAA(host: String): List<String> {
+    suspend fun resolveAAAA(host: String, clientIp: String = ""): List<String> {
         val family = Domains.familyOf(host) ?: return emptyList()
         if (v6Fused()) return emptyList()
         val now = System.currentTimeMillis()
         val e = v6Cache[host]
-        if (e != null && now - e.at < e.ttl) return e.ips
+        if (e != null && now - e.at < e.ttl) return answerFor(host, clientIp, e.ips, v6 = true)
         // 锁定期间 v6 也一样：已经坐实的地址原样给，不再重探（否则每 2 分钟就换一批 v6 地址）。
-        if (locked && e != null && e.ips.isNotEmpty()) return e.ips
+        // 与 v4 一致：钉住的是「这一池地址」，同客户端短时间重问仍可换到池里下一段。
+        if (locked && e != null && e.ips.isNotEmpty()) return answerFor(host, clientIp, e.ips, v6 = true)
 
         val lock = v6Locks.getOrPut(host) { Mutex() }
         if (!lock.tryLock()) {
-            return e?.ips ?: emptyList()
+            // 另一路 AAAA 正在探测：把手上已有的结论按同一套应答管线给出去，不空等也不再探。
+            val have = e?.ips ?: return emptyList()
+            return answerFor(host, clientIp, have, v6 = true)
         }
         try {
-            return computeV6(host, family)
+            return computeV6(host, family, clientIp)
         } finally {
             lock.unlock()
         }
     }
 
     /** 带预算版本：超时退回已有缓存（与 v4 的 resolveWithin 同语义）。 */
-    suspend fun resolveAAAAWithin(host: String, budgetMs: Long): List<String> {
-        val direct = withTimeoutOrNull(budgetMs) { resolveAAAA(host) }
+    suspend fun resolveAAAAWithin(host: String, budgetMs: Long, clientIp: String = ""): List<String> {
+        val direct = withTimeoutOrNull(budgetMs) { resolveAAAA(host, clientIp) }
         if (!direct.isNullOrEmpty()) return direct
-        return v6Cache[host]?.ips ?: emptyList()
+        val stale = v6Cache[host]?.ips ?: return emptyList()
+        return answerFor(host, clientIp, stale, v6 = true)
     }
 
-    private suspend fun computeV6(host: String, family: Family): List<String> {
+    private suspend fun computeV6(host: String, family: Family, clientIp: String = ""): List<String> {
         val (fromDoh, fromSys, fromPub) = coroutineScope {
             val d = async { runCatching { doh.query(host, DnsCodec.TYPE_AAAA) }.getOrElse { emptyList() } }
             val sy = async {
@@ -330,32 +335,59 @@ class Accelerator(
 
         val usable = cand.filter { !isBlacklisted(host, it) }.take(V6_MAX_CANDIDATES)
         if (usable.isEmpty()) {
-            // 没有 AAAA 候选 ≠ 没有 v6 出口：不计熔断；负缓存 2 分钟（浏览器每连接都问 AAAA）
+            // 没有 AAAA 候选 ≠ 没有 v6 出口：不计熔断。
+            // 历史 v6 地址排在"回 NODATA"之前——它们都真探通过，比让客户端退回 v4 更有价值（1.0.33）。
+            val hist = ipQueue.answerOrder(host, v6 = true)
+            if (hist.isNotEmpty()) {
+                val ips = answerFor(host, clientIp, hist, v6 = true)
+                storeV6(host, ips, V6_FALLBACK_TTL_MS)
+                log("AAAA $host 本轮没有 v6 候选，用历史 v6 地址兜底（${ips.size} 条，可能来自上一个网络） mode=${Profiles.modeKey}")
+                return ips
+            }
+            // 负缓存 2 分钟（浏览器每连接都问 AAAA）
             storeV6(host, emptyList(), V6_NEGATIVE_MS)
             return emptyList()
         }
 
-        val results = probeAllRated(host, usable, family, null)
+        // 与 v4 对齐：前几个候选除了握手还要定量测速——只回 2–3 条，这 2–3 条必须是真快的。
+        // 最多测 V6_RATE_PROBES 个，比 v4 的 3 个持平：v6 候选本来就只有 6 个上限。
+        val rateEligible = usable.take(V6_RATE_PROBES).toHashSet()
+        val results = probeAllRated(host, usable, family, rateEligible)
         val canConfirm = family.rule?.needles?.isNotEmpty() == true
         fun ok(r: Prober.Result): Boolean =
             if (canConfirm) r.verified else (r.httpCode != null || family.rule == null)
         val alive = results.filter { ok(it) && it.scoreMs > 0 }
         if (alive.isEmpty()) {
+            val hist = ipQueue.answerOrder(host, v6 = true)
+            if (hist.isNotEmpty()) {
+                // 有历史 v6 可给时不熔断、也不记负缓存：否则下次连历史都给不出去。
+                val ips = answerFor(host, clientIp, hist, v6 = true)
+                storeV6(host, ips, V6_FALLBACK_TTL_MS)
+                log("AAAA $host 本轮 v6 全部不可达（候选 ${usable.size} 条），用历史 v6 地址兜底（${ips.size} 条，可能来自上一个网络） mode=${Profiles.modeKey}")
+                return ips
+            }
             log("IPv6 全部不可达 $host（候选 ${usable.size} 条），本轮按无 v6 处理 mode=${Profiles.modeKey}")
             noteV6Miss()
             storeV6(host, emptyList(), RETRY_TTL_MS)
             return emptyList()
         }
         noteV6OK()
-        val fresh = alive
-            .sortedWith(compareByDescending<Prober.Result> { it.verified }.thenBy { it.scoreMs })
-            .map { it.ip }
-            .distinct()
-        // v6 与 v4 共用一份队列：一个域名只属于一个族，键不会打架。
-        // 本轮结论整段提到队头，历史可用地址留在后面——一次探测不该把上次能用的地址丢掉。
-        val ips = remember(host, fresh).ifEmpty { fresh }.take(V6_MAX_ANSWERS)
+        // 排序优先级与 v4 完全一致：内容坐实 > 实测吞吐 > 握手时延；
+        // 再按 /64 分组轮转错开（同段地址不挤进前几条）。这一步零流量。
+        val sorted = alive.sortedWith(
+            compareByDescending<Prober.Result> { it.verified }
+                .thenByDescending { it.rateKbps }
+                .thenBy { it.scoreMs },
+        ).map { it.ip }.distinct()
+        val diversified = diversifyAnswers(sorted)
+        // 队头优先 + streak 排序 + 按 v6 口径切片（默认 2 条，覆盖不足 2 个 /64 时放宽到 3），
+        // 同一客户端 10 秒内重问仍可换到池里下一段——与 v4 同一条管线。
+        val queued = remember(host, diversified, v6 = true).ifEmpty { diversified }
+        val ips = answerFor(host, clientIp, queued, v6 = true)
         storeV6(host, ips, Profiles.ttlMs)
-        log("AAAA $host → ${ips.joinToString("/")}（${usable.size} 候选，${alive.count { it.verified }} 条坐实内容） mode=${Profiles.modeKey}")
+        val q = ipQueue.size(host, v6 = true)
+        val msg6 = "AAAA $host → ${ips.joinToString("/")}（${usable.size} 候选，${alive.count { it.verified }} 条坐实，队列 $q） mode=${Profiles.modeKey}"
+        if (host == Domains.MAIN_HOST) say(msg6, LogLevel.GREEN) else log(msg6)
         return ips
     }
 
@@ -408,14 +440,14 @@ class Accelerator(
      *  2. 条数：默认 6 条，覆盖不足 3 个 /24 才放宽到 8（[AnswerPlan.slice]）；
      *  3. 批次：同一客户端 10 秒内重复来问 → 第 2 次起换下一段（把上次没给过的地址先给出去）。
      */
-    private fun answerFor(host: String, clientIp: String, raw: List<String>): List<String> {
+    private fun answerFor(host: String, clientIp: String, raw: List<String>, v6: Boolean = false): List<String> {
         if (raw.isEmpty()) return raw
-        val ordered = ipQueue.answerOrder(host)
+        val ordered = ipQueue.answerOrder(host, v6)
         // 队列视图可能比 raw 少（例如兜底来的系统解析结果还没进队列）：补在后面，不丢地址。
         val full = if (ordered.isEmpty()) raw else (ordered + raw.filterNot { it in ordered }).distinct()
-        val d = batches.decide(clientIp, host, full, System.currentTimeMillis())
+        val d = batches.decide(clientIp, host, full, System.currentTimeMillis(), v6)
         if (d.rotated && host == Domains.MAIN_HOST) {
-            say("$host 客户端 ${clientIp} 在 ${AnswerBatch.REPEAT_WINDOW_MS / 1000}s 内重问第 ${d.repeats} 次 → 换一段候选（从第 ${d.cursor + 1} 条起，共 ${d.ips.size} 条）", LogLevel.DIM)
+            say("$host${if (v6) " (AAAA)" else ""} 客户端 ${clientIp} 在 ${AnswerBatch.REPEAT_WINDOW_MS / 1000}s 内重问第 ${d.repeats} 次 → 换一段候选（从第 ${d.cursor + 1} 条起，共 ${d.ips.size} 条）", LogLevel.DIM)
         } else if (d.wrapped) {
             say("$host 整池候选都被同一客户端试过（${d.repeats} 次重问），回到首选；换网或手动刷新才会重新探测", LogLevel.DIM)
         }
@@ -463,28 +495,64 @@ class Accelerator(
         runCatching {
             val f = File(path)
             if (!f.isFile) return
-            val entries = JSONObject(f.readText()).optJSONObject("entries") ?: return
+            val root = JSONObject(f.readText())
             var n = 0
-            for (host in entries.keys()) {
-                if (Domains.familyOf(host) == null) continue
-                val e = entries.optJSONObject(host) ?: continue
-                val arr = e.optJSONArray("ips") ?: continue
-                val ips = (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { s -> s.isNotEmpty() } }
-                if (ips.isEmpty()) continue
-                // at=now、ttl=1s：启动瞬间可用（宽限期），随即便标为 stale 走后台补验，
-                // 不会假装"刚测过"而跳过验证。
-                if (cache.putIfAbsent(host, Entry(ips, now, 1_000L, verified = true)) == null) {
-                    ipQueue.note(host, ips)
-                    // 同时灌进轮换账本：当作"上一进程刚坐实"的结论，本轮首选会被当场复验，
-                    // 其余沿用——恢复后第一轮只花 1 条复验的流量，而不是整池重探。
-                    confirmed[host] = ips.map {
-                        Prober.Result(it, 0, 0, null, verified = true, verifiedAt = now)
+            val v4Obj = root.optJSONObject(SECTION_V4)
+            val v6Obj = root.optJSONObject(SECTION_V6)
+            if (v4Obj != null || v6Obj != null) {
+                // 1.0.33 起的格式：两族各一个分区，同一个域名在两边各有一条独立队列
+                if (v4Obj != null) n += loadSection(v4Obj, now, v6 = false)
+                if (v6Obj != null) n += loadSection(v6Obj, now, v6 = true)
+            } else {
+                // 兼容 1.0.32 及更早的格式：一份 entries，靠地址里有没有 ':' 判族
+                val entries = root.optJSONObject("entries") ?: return
+                for (host in entries.keys()) {
+                    if (Domains.familyOf(host) == null) continue
+                    val arr = entries.optJSONObject(host)?.optJSONArray("ips") ?: continue
+                    val ips = (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { x -> x.isNotEmpty() } }
+                    if (ips.isEmpty()) continue
+                    val (v4Ips, v6Ips) = AnswerPlan.splitByFamily(ips)
+                    if (v4Ips.isNotEmpty()) {
+                        installV4(host, v4Ips, now)
+                        n++
                     }
-                    n++
+                    if (v6Ips.isNotEmpty()) {
+                        installV6(host, v6Ips, now)
+                        n++
+                    }
+                    ipQueue.note(host, ips)
                 }
             }
-            if (n > 0) log("已加载上次坐实的可用池：$n 个域名（秒开，同时后台补验）")
+            if (n > 0) log("已加载上次坐实的可用池：$n 条记录（秒开，同时后台补验）")
         }
+    }
+
+    private fun loadSection(obj: JSONObject, now: Long, v6: Boolean): Int {
+        var n = 0
+        for (host in obj.keys()) {
+            if (Domains.familyOf(host) == null) continue
+            val arr = obj.optJSONObject(host)?.optJSONArray("ips") ?: continue
+            val ips = (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { x -> x.isNotEmpty() } }
+            if (ips.isEmpty()) continue
+            if (v6) installV6(host, ips, now) else installV4(host, ips, now)
+            ipQueue.note(host, ips)
+            n++
+        }
+        return n
+    }
+
+    /** at=now、ttl=1s：启动瞬间可用（宽限期），随即便标为 stale 走后台补验，不假装"刚测过"。 */
+    private fun installV4(host: String, ips: List<String>, now: Long) {
+        if (cache.putIfAbsent(host, Entry(ips, now, 1_000L, verified = true)) == null) {
+            // 同时灌进轮换账本：当作"上一进程刚坐实"，恢复后第一轮只花 1 条复验的流量。
+            confirmed[host] = ips.map {
+                Prober.Result(it, 0, 0, null, verified = true, verifiedAt = now)
+            }
+        }
+    }
+
+    private fun installV6(host: String, ips: List<String>, now: Long) {
+        v6Cache.putIfAbsent(host, V6Entry(ips, now, 1_000L))
     }
 
     /**
@@ -497,17 +565,23 @@ class Accelerator(
         val path = poolCachePath ?: return
         synchronized(poolCacheLock) {
             runCatching {
-                val entries = JSONObject()
                 val nowSec = System.currentTimeMillis() / 1000L
-                for ((host, ips) in ipQueue.snapshot()) {
-                    if (ips.isEmpty()) continue
-                    entries.put(host, JSONObject().put("ips", JSONArray(ips)).put("at", nowSec))
+                fun section(v6: Boolean): JSONObject {
+                    val o = JSONObject()
+                    for ((host, ips) in ipQueue.snapshot(v6)) {
+                        if (ips.isEmpty()) continue
+                        o.put(host, JSONObject().put("ips", JSONArray(ips)).put("at", nowSec))
+                    }
+                    return o
                 }
-                if (entries.length() == 0) return
+
+                // 两族分开存：同一个域名在 v4 / v6 各有一条独立队列，落盘也不混。
+                val root = JSONObject().put("version", 2).put(SECTION_V4, section(false)).put(SECTION_V6, section(true))
+                if (root.optJSONObject(SECTION_V4)?.length() == 0 && root.optJSONObject(SECTION_V6)?.length() == 0) return
                 val f = File(path)
                 f.parentFile?.mkdirs()
                 val tmp = File(path + ".tmp")
-                tmp.writeText(JSONObject().put("entries", entries).toString())
+                tmp.writeText(root.toString())
                 if (!tmp.renameTo(f)) {
                     f.writeText(tmp.readText())
                     tmp.delete()
@@ -912,6 +986,15 @@ class Accelerator(
             cache.remove(h)
             runCatching { resolve(h) }
         }
+        // v6 与 v4 对齐：换网 / 手动刷新时也已经 v6 结论作废（见 invalidate），
+        // 这里必须同样重探，否则 AAAA 只能等下一次被问到才更新。
+        // 只探主域名和"历史上有 v6 可用地址"的域名：AAA 记录本来就不是每个域名都有，
+        // 给没有 v6 的域名每轮发一次 AAAA 查询是纯浪费（还多一条负缓存）。
+        for (h in Profiles.warmHosts) {
+            if (h != Domains.MAIN_HOST && ipQueue.size(h, v6 = true) == 0) continue
+            v6Cache.remove(h)
+            runCatching { resolveAAAA(h) }
+        }
         val elapsed = (System.currentTimeMillis() - start) / 1000.0
         say(String.format("———————— 刷新结束（耗时 %.1fs）：%s ————————", elapsed, refreshSummary()), LogLevel.DIM)
     }
@@ -920,7 +1003,9 @@ class Accelerator(
     private fun refreshSummary(): String {
         val ips = cache[Domains.MAIN_HOST]?.ips ?: emptyList()
         if (ips.isEmpty()) return "主域名 ${Domains.MAIN_HOST} 暂无可用 IP，下一轮继续尝试"
-        val text = "主域名 ${Domains.MAIN_HOST} → ${ips.take(3).joinToString("/")}"
+        val v6 = v6Cache[Domains.MAIN_HOST]?.ips ?: emptyList()
+        val v6Text = if (v6.isEmpty()) " / v6 暂无" else " / v6 ${v6.take(2).joinToString("/")}"
+        val text = "主域名 ${Domains.MAIN_HOST} → ${ips.take(3).joinToString("/")}$v6Text"
         return if (locked) "$text 已锁定（换网或手动刷新才重新选路）" else "$text（未锁定，下一轮继续验证）"
     }
 
@@ -1003,7 +1088,7 @@ class Accelerator(
      * 这就是"新探测只补充、不丢弃"的执行点：`ips` 只代表本轮的结果，
      * 返回值才是"本轮 + 历史"的合并视图，缓存与应答都用后者。
      */
-    private fun remember(host: String, ips: List<String>): List<String> {
+    private fun remember(host: String, ips: List<String>, v6: Boolean = false): List<String> {
         // 每轮探测结束：只要队列真的变了就落一次盘。
         // 探测是"一轮接一轮"的，稳态下队头往往一模一样，那时 note 返回 false、不写文件。
         if (ipQueue.note(host, ips)) {
@@ -1011,7 +1096,7 @@ class Accelerator(
             // 队列变了 → 这个域名的「换段指针」回队头：新结论优先，别继续给旧地址的下一段
             batches.resetHost(host)
         }
-        return ipQueue.peek(host)
+        return ipQueue.peek(host, v6)
     }
 
     /**
@@ -1061,7 +1146,7 @@ class Accelerator(
         /** 单个候选来源最多贡献几条地址，保证多源都有机会进入探测。 */
         private const val SOURCE_QUOTA = 8
 
-        /** 每个域名最多保留几条历史可用 IP（LRU 队列容量）。 */
+        /** 每个域名「每族」最多保留几条历史可用 IP（队列容量，v4 / v6 各一条队列）。 */
         private const val IPS_PER_HOST_MAX = IpQueue.DEFAULT_CAPACITY
         /** 过期宽限：过期后这么久内仍用旧答案应答，同时后台补刷。 */
         private const val GRACE_MS = 60_000L
@@ -1081,10 +1166,19 @@ class Accelerator(
         // ---- IPv6 通道参数（与 Go 两端逐项一致）----
         private const val V6_SOURCE_QUOTA = 3
         private const val V6_MAX_CANDIDATES = 6
-        private const val V6_MAX_ANSWERS = 2
+
+        /** v6 一轮给几个候选做定量测速（只回 2–3 条，测的就是会发出去的那几条）。 */
+        private const val V6_RATE_PROBES = 3
         private const val V6_FUSE_FAILS = 2
         private const val V6_FUSE_MS = 30L * 60 * 1000
         private const val V6_NEGATIVE_MS = 2L * 60 * 1000
+
+        /** v6 用历史地址兜底时的有效期：比一次成功探测短，下一问就会重新找可用地址。 */
+        private const val V6_FALLBACK_TTL_MS = 60_000L
+
+        /** 落盘文件里两族的分区名。 */
+        private const val SECTION_V4 = "v4"
+        private const val SECTION_V6 = "v6"
     }
 }
 

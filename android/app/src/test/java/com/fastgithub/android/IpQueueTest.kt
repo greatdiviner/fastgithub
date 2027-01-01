@@ -177,4 +177,54 @@ class IpQueueTest {
         // 容量 2：1.1.1.1 被淘汰，streak 也要跟着清掉
         assertEquals(0, q.streakOf("github.com", "1.1.1.1"))
     }
+
+    // ---- 按「域名 + 族」分键（1.0.33：v6 与 v4 完全对齐）----
+
+    @Test
+    fun familiesHaveIndependentQueues() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("140.82.112.3", "2606:50c0:8000::154"))
+        // 一个域名两队：A 一条、AAAA 一条，互不占位
+        assertEquals(1, q.size("github.com"))
+        assertEquals(1, q.size("github.com", v6 = true))
+        assertEquals(listOf("140.82.112.3"), q.peek("github.com"))
+        assertEquals(listOf("2606:50c0:8000::154"), q.peek("github.com", v6 = true))
+        assertEquals(listOf("140.82.112.3"), q.peek("github.com", v6 = false))
+        // 快照也是两份：落盘才能分成不同的 key
+        assertEquals(setOf("github.com"), q.snapshot().keys)
+        assertEquals(setOf("github.com"), q.snapshot(v6 = true).keys)
+    }
+
+    @Test
+    fun familyCapacityIsCountedSeparately() {
+        val q = IpQueue(2)
+        q.note("github.com", listOf("1.1.1.1", "2.2.2.2"))
+        q.note("github.com", listOf("2606:50c0::1", "2606:50c0::2", "2606:50c0::3"))
+        // v6 队超容量淘汰队尾，但一条 v4 都不许被挤掉
+        assertEquals(listOf("1.1.1.1", "2.2.2.2"), q.peek("github.com"))
+        // 整段插到队头、段内保持原顺序，淘汰只发生在队尾（最差/最久的那条）
+        assertEquals(listOf("2606:50c0::1", "2606:50c0::2"), q.peek("github.com", v6 = true))
+    }
+
+    @Test
+    fun answerOrderRanksWithinFamily() {
+        val q = IpQueue(10)
+        repeat(3) { q.note("github.com", listOf("140.82.112.3", "2606:50c0:8000::154")) }
+        q.note("github.com", listOf("140.82.113.4", "2606:50c0:8001::154"))
+        assertEquals(listOf("140.82.112.3", "140.82.113.4"), q.answerOrder("github.com", v6 = false))
+        assertEquals(listOf("2606:50c0:8000::154", "2606:50c0:8001::154"), q.answerOrder("github.com", v6 = true))
+    }
+
+    @Test
+    fun familyStreakIsTrackedSeparately() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("140.82.112.3"))
+        // 只探到 v6、没有 v4：v4 那条不该被当成"缺席"衰减
+        q.note("github.com", listOf("2606:50c0::1"))
+        assertEquals(1, q.streakOf("github.com", "140.82.112.3"))
+        assertEquals(1, q.streakOf("github.com", "2606:50c0::1"))
+        q.note("github.com", listOf("140.82.112.3"))
+        assertEquals(2, q.streakOf("github.com", "140.82.112.3"))
+        assertEquals(1, q.streakOf("github.com", "2606:50c0::1"))
+    }
 }

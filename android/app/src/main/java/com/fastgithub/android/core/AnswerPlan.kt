@@ -24,6 +24,19 @@ object AnswerPlan {
     /** 至少要覆盖几个不同 /24。 */
     const val MIN_SUBNETS = 3
 
+    /** IPv6 的默认条数：客户端拿到 AAAA 会和 A 并行竞速，回多了只是在拖 Happy Eyeballs。 */
+    const val V6_BASE_ANSWERS = 2
+
+    /** IPv6 为了凑够独立 /64 数，最多放宽到几条。 */
+    const val V6_HARD_MAX = 3
+
+    /** IPv6 至少覆盖几个不同 /64。 */
+    const val V6_MIN_SUBNETS = 2
+
+    /** 按族取默认参数：v4 = 6/8/3 段，v6 = 2/3/2 段。 */
+    fun slice(order: List<String>, v6: Boolean): List<String> =
+        if (v6) slice(order, V6_BASE_ANSWERS, V6_HARD_MAX, V6_MIN_SUBNETS) else slice(order)
+
     /**
      * 按"先保 /24 覆盖面、再省条数"的规则切片。
      *
@@ -75,9 +88,49 @@ object AnswerPlan {
     /** 覆盖了几个不同的 /24。 */
     fun subnets(ips: List<String>): Int = ips.map { subnet24(it) }.toHashSet().size
 
-    /** 与 dns/Accelerator 里的实现保持同一口径：IPv4 取前三段；非 IPv4 原样当一段。 */
+    /**
+     * 族内"同一个机房段"的键：IPv4 取 /24（前三段），IPv6 取 /64（前四组）。
+     *
+     * 为什么 v6 是 /64：一台 /64 里的地址由同一个边缘节点服务，抗"整段一起挂"看的是 /64 数，
+     * 不是地址条数——和 v4 用 /24 的道理完全一样。
+     */
     fun subnet24(ip: String): String {
+        if (ip.contains(':')) {
+            val g = expandV6(ip) ?: return ip
+            // 必须按数值规整成 4 位十六进制：`::1` 与 `0:0:0:1` 是同一个地址，
+            // 直接比字符串会把同一个 /64 当成两段，段数统计就虚高了。
+            return g.take(4).map { String.format("%04x", it) }.joinToString(":")
+        }
         val i = ip.lastIndexOf('.')
         return if (i > 0) ip.substring(0, i) else ip
+    }
+
+    /** 把一份混合地址列表按族拆开：返回 (IPv4, IPv6)。 */
+    fun splitByFamily(ips: List<String>): Pair<List<String>, List<String>> {
+        val v4 = ArrayList<String>(ips.size)
+        val v6 = ArrayList<String>(ips.size)
+        for (ip in ips) if (ip.contains(':')) v6.add(ip) else v4.add(ip)
+        return v4 to v6
+    }
+
+    /** 把 `::` 压缩写法展开成 8 组；解析不了就返回 null（调用方原样当一段）。 */
+    private fun expandV6(ip: String): List<Int>? {
+        val core = ip.substringBefore('%')
+        val dbl = core.indexOf("::")
+        val head: List<String>
+        val tail: List<String>
+        if (dbl >= 0) {
+            head = core.substring(0, dbl).split(':').filter { it.isNotEmpty() }
+            tail = core.substring(dbl + 2).split(':').filter { it.isNotEmpty() }
+        } else {
+            head = core.split(':').filter { it.isNotEmpty() }
+            tail = emptyList()
+        }
+        val total = head.size + tail.size
+        if (total > 8 || (dbl < 0 && total != 8)) return null
+        val fill = 8 - total
+        val groups = head + List(fill) { "0" } + tail
+        // 只接受纯十六进制组；IPv4 内嵌写法（::ffff:1.2.3.4）直接放弃，由调用方原样当一段
+        return groups.map { it.toIntOrNull(16) ?: return null }
     }
 }

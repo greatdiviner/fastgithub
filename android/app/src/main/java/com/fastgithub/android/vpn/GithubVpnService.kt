@@ -282,8 +282,12 @@ class GithubVpnService : VpnService() {
         // Happy Eyeballs（RFC 8305）的服务端一侧：客户端拿到 A 与 AAAA 会自己并行竞速，
         // 我们只保证每条 AAAA 都是实测坐实过的（最多 2 条）；拿不到就回 NODATA，客户端自然退回 IPv4。
         if (isAAAA) {
-            val v6 = runBlocking { accelerator.resolveAAAAWithin(host, accelerator.budgetFor(DNS_BUDGET_MS)) }
-            val bytes6 = v6.take(V6_MAX_ANSWERS).mapNotNull { DnsCodec.ipToBytes(it, DnsCodec.TYPE_AAAA) }
+            // 条数由 AnswerPlan 的 v6 口径决定（默认 2 条、覆盖不足 2 个 /64 时放宽到 3），
+            // 这里只兜一个硬上限，和 v4 分支对称。
+            val v6 = runBlocking {
+                accelerator.resolveAAAAWithin(host, accelerator.budgetFor(DNS_BUDGET_MS), clientIp)
+            }
+            val bytes6 = v6.take(AnswerPlan.V6_HARD_MAX).mapNotNull { DnsCodec.ipToBytes(it, DnsCodec.TYPE_AAAA) }
             return DnsCodec.buildResponse(q, bytes6, ttl = TTL_SEC)
         }
 
@@ -366,7 +370,6 @@ class GithubVpnService : VpnService() {
         /** 条数由 AnswerPlan.slice 决定（默认 6、凑 /24 最多 8），这里只是最终护栏。 */
         private const val MAX_ANSWERS = AnswerPlan.HARD_MAX
         /** AAAA 只回 2 条：HE 先用排头那条，第二条留一次重试。 */
-        private const val V6_MAX_ANSWERS = 2
         private const val DNS_BUDGET_MS = 900L
 
         fun start(ctx: Context) {
