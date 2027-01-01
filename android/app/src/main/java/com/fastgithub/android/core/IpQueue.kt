@@ -1,20 +1,25 @@
 package com.fastgithub.android.core
 
 /**
- * 每个域名的"可用 IP"队列（LRU，队头最新）。
+ * 每个域名的"历史可用 IP"队列。
  *
  * 目的：一次新探测只应该**补充**结论，而不该把历史上已经坐实的地址丢掉——
  * 上次能用、这次没探到的地址，往往只是"这轮没轮到它"，不是"它坏了"。
  *
- * 规则（刻意保持简单，好推理）：
- *  - 插入：本轮探测到的可用 IP 按"从好到差"整段提到队头，段内保持先后；已存在的先摘掉再插，天然去重。
- *  - 读取：**不改变顺序**。访问一个地址不代表它变新，顺序只由插入决定（真 LRU 会用读改写顺序，
- *    这里故意不这么做：队头必须稳定是"最近一轮探到的最优地址"，翻历史不能把它挤下去）。
- *  - 容量：每个域名最多 [capacity] 条，超出从队尾淘汰（最久没被探到的先走）。
+ * **它不是 LRU**：读取/命中都不会把元素往前挪。顺序只由**插入**决定，
+ * 所以队头永远是"最后一批被探到的可用地址里最优的那几个"，不会因为被访问过就变成"最热"。
+ * 语义上更接近"按最后一次被探到的时间排序的去重队列"（insertion-recency queue）：
+ *
+ *  - 插入：本轮探测到的可用 IP 按"从好到差"整段提到队头，已存在的先摘掉再插（天然去重），
+ *    段内保持先后顺序；
+ *  - 读取：**不改变顺序**；
+ *  - 容量：每个域名最多 [capacity] 条，**只有插入才会淘汰**——超出时从队尾（最久没被探到的）丢掉；
+ *  - 清空：没有任何"因为换网 / 刷新 / 失败"而整体清空的入口，历史只靠插入自然沉降。
+ *    进程被系统杀掉时内存队列当然会没，落盘的那份会在下次启动时重新灌回来。
  *
  * 线程安全：内部一把锁。调用点在 DNS 工作线程与后台探测协程之间来回切，不能裸奔。
  */
-class IpLru(private val capacity: Int = 10) {
+class IpQueue(private val capacity: Int = DEFAULT_CAPACITY) {
 
     private val byHost = HashMap<String, ArrayDeque<String>>()
 
@@ -47,8 +52,10 @@ class IpLru(private val capacity: Int = 10) {
 
     fun size(host: String): Int = synchronized(byHost) { byHost[host]?.size ?: 0 }
 
-    /** 网络切换 / 用户手动重置时清空：换了网，旧地址的结论不再成立。 */
-    fun clear() = synchronized(byHost) { byHost.clear() }
+    /** 全部域名 → 队头优先的队列快照，用于落盘。 */
+    fun snapshot(): Map<String, List<String>> = synchronized(byHost) {
+        byHost.mapValues { it.value.toList() }
+    }
 
     companion object {
         /** 每个域名最多留几条历史可用 IP。 */

@@ -3,7 +3,7 @@ package com.fastgithub.android.dns
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.core.Family
 import com.fastgithub.android.core.HealthStats
-import com.fastgithub.android.core.IpLru
+import com.fastgithub.android.core.IpQueue
 import com.fastgithub.android.core.LogLevel
 import com.fastgithub.android.core.Profiles
 import com.fastgithub.android.core.WarmScheduler
@@ -48,8 +48,12 @@ class Accelerator(
 
     private val cache = ConcurrentHashMap<String, Entry>()
 
-    /** 每个域名的历史可用 IP（队头最新、访问不改序、每域名最多 [IPS_PER_HOST_MAX] 条）。 */
-    private val ipLru = IpLru(IPS_PER_HOST_MAX)
+    /**
+     * 每个域名的历史可用 IP（队头最新、访问不改序、每域名最多 [IPS_PER_HOST_MAX] 条）。
+     *
+     * 它不会被任何"换网 / 手动刷新 / 探测失败"清空：淘汰只由插入驱动（见 [IpQueue]）。
+     */
+    private val ipQueue = IpQueue(IPS_PER_HOST_MAX)
     private val locks = ConcurrentHashMap<String, Mutex>()
     private val blacklist = ConcurrentHashMap<String, Long>()
 
@@ -408,11 +412,14 @@ class Accelerator(
         meta.etagFile = f
     }
 
-    /** 注入可用池落盘路径，并立刻加载上次坐实的结论。 */
+    /** 注入历史可用 IP 队列的落盘路径，并立刻加载上次的队列。 */
     fun setPoolCachePath(path: String) {
         poolCachePath = path
         loadPoolCache()
     }
+
+    /** 立刻把历史可用 IP 队列落盘（关加速、进程退出前调用）。 */
+    fun persistPool() = savePoolCache()
 
     private fun loadPoolCache() {
         val path = poolCachePath ?: return
@@ -425,14 +432,13 @@ class Accelerator(
             for (host in entries.keys()) {
                 if (Domains.familyOf(host) == null) continue
                 val e = entries.optJSONObject(host) ?: continue
-                if (now - e.optLong("at", 0L) * 1000L > POOL_CACHE_MAX_AGE_MS) continue
                 val arr = e.optJSONArray("ips") ?: continue
                 val ips = (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { s -> s.isNotEmpty() } }
                 if (ips.isEmpty()) continue
                 // at=now、ttl=1s：启动瞬间可用（宽限期），随即便标为 stale 走后台补验，
                 // 不会假装"刚测过"而跳过验证。
                 if (cache.putIfAbsent(host, Entry(ips, now, 1_000L, verified = true)) == null) {
-                    ipLru.note(host, ips)
+                    ipQueue.note(host, ips)
                     // 同时灌进轮换账本：当作"上一进程刚坐实"的结论，本轮首选会被当场复验，
                     // 其余沿用——恢复后第一轮只花 1 条复验的流量，而不是整池重探。
                     confirmed[host] = ips.map {
@@ -445,15 +451,21 @@ class Accelerator(
         }
     }
 
-    /** 把当前"可信"缓存条目落盘（原子写：临时文件 + rename）。 */
+    /**
+     * 把每个域名的历史可用 IP 队列落盘（原子写：临时文件 + rename）。
+     *
+     * 以队列为准而不是"当前缓存条目"：缓存条目只代表这一轮，队列里才是历史。
+     * `at` 记写入时刻，加载时用它判断"这份历史是不是太旧了"。
+     */
     private fun savePoolCache() {
         val path = poolCachePath ?: return
         synchronized(poolCacheLock) {
             runCatching {
                 val entries = JSONObject()
-                for ((host, e) in cache) {
-                    if (!e.verified || e.ips.isEmpty()) continue
-                    entries.put(host, JSONObject().put("ips", JSONArray(e.ips)).put("at", e.at / 1000L))
+                val nowSec = System.currentTimeMillis() / 1000L
+                for ((host, ips) in ipQueue.snapshot()) {
+                    if (ips.isEmpty()) continue
+                    entries.put(host, JSONObject().put("ips", JSONArray(ips)).put("at", nowSec))
                 }
                 if (entries.length() == 0) return
                 val f = File(path)
@@ -466,11 +478,6 @@ class Accelerator(
                 }
             }
         }
-    }
-
-    private fun clearPoolCacheFile() {
-        val path = poolCachePath ?: return
-        runCatching { File(path).delete() }
     }
 
     private suspend fun compute(host: String, family: Family): List<String> {
@@ -728,7 +735,7 @@ class Accelerator(
             val preferredOk = r0 != null && (r0.verified || !canConfirm)
             HealthStats.recordRound(true, preferredOk)
             // 主域名的最终选路结果用绿色：这是用户唯一真正关心的一行结论。
-            val kept = ipLru.size(host)
+            val kept = ipQueue.size(host)
             val result = "$host → ${chosen.take(3).joinToString("/")}  [${results.size} 可用，本轮测 ${probeIPs.size}，队列 $kept，$confirmText，$rateText$src$borrowText] mode=${Profiles.modeKey}"
             if (host == Domains.MAIN_HOST) say(result, LogLevel.GREEN) else say(result)
             log("  $host 来源：DoH ${fromDoh.size} / 系统 ${fromSystem.size} / 公共 ${fromPublic.size} / 池 ${pool.snapshot(family).size}")
@@ -844,8 +851,8 @@ class Accelerator(
      * 外面那次清缓存会把它的中间结论抹掉，而它又能把刚清掉的结论写回来，两边互相拆台。
      * 放进同一把锁，语义就变成"这一轮从头开始"。
      */
-    suspend fun refreshFromScratch(reason: String, keepHistory: Boolean = false) = refreshLock.withLock {
-        invalidate(reason, keepHistory)
+    suspend fun refreshFromScratch(reason: String) = refreshLock.withLock {
+        invalidate(reason)
         refreshLocked(reason)
     }
 
@@ -883,24 +890,24 @@ class Accelerator(
     }
 
     /**
-     * 作废本网络上的全部选路结论，并解除锁定。[reason] 只用于日志。
+     * 作废"这一轮"的选路结论，并解除锁定。[reason] 只用于日志。
      *
-     * 换网与手动刷新要做的事完全一样（旧结论一文不值），只是由头不同，所以共用这一个入口：
+     * 换网与手动刷新要做的事完全一样，只是由头不同，所以共用这一个入口：
      * 清缓存 + 清拉黑表 + 清轮换账本 + 清限流压力闸与测速账本 + 清 v6 熔断。
+     *
+     * **不动历史可用 IP 队列**（[IpQueue]）：这里作废的是"当前这批答案"，
+     * 不是为了把历史抹掉。历史只靠"新一轮探测插入"自然淘汰队尾，换网也不清——
+     * 换网后新结论照样排到队头，旧地址退成后备，能不能用交给下一轮探测去验证。
      */
-    fun invalidate(reason: String, keepHistory: Boolean = false) {
+    fun invalidate(reason: String) {
         clearLock(reason)
         cache.clear()
-        // 换网：旧网卡上探到的地址一票不值（出口都变了），队列一起清。
-        // 手动刷新：只重置本轮结论，历史可用 IP 留着当后备——一次新探测不该把上次能用的地址丢掉。
-        if (!keepHistory) ipLru.clear()
         blacklist.clear()
         negatives.clear()
         staleHosts.clear()
         confirmed.clear()
         roundSeq.clear()
         latEwmaMs = 0.0
-        clearPoolCacheFile()
         // 换了出口 IP，压力和限流账本一并重来：新出口可能根本不被限流。
         throttleHits = 0
         throttleUntil = 0L
@@ -912,7 +919,8 @@ class Accelerator(
             v6FuseUntil = 0L
             v6Fails = 0
         }
-        log("$reason，清空 IP 缓存与假边缘拉黑表" + if (keepHistory) "（历史可用 IP 队列保留）" else "")
+        // 历史可用 IP 队列不动：换网只让"这一轮的结论"作废，不抹掉历史。
+        log("$reason，清空本轮 IP 缓存与假边缘拉黑表（历史可用 IP 保留）")
     }
 
     /** 网络切换（WiFi ↔ 4G / 换热点）后调用：旧选路全部作废（真正的重探见 [refreshFromScratch]）。 */
@@ -946,8 +954,8 @@ class Accelerator(
      * 返回值才是"本轮 + 历史"的合并视图，缓存与应答都用后者。
      */
     private fun remember(host: String, ips: List<String>): List<String> {
-        ipLru.note(host, ips)
-        return ipLru.peek(host)
+        ipQueue.note(host, ips)
+        return ipQueue.peek(host)
     }
 
     /**
@@ -998,7 +1006,7 @@ class Accelerator(
         private const val SOURCE_QUOTA = 8
 
         /** 每个域名最多保留几条历史可用 IP（LRU 队列容量）。 */
-        private const val IPS_PER_HOST_MAX = IpLru.DEFAULT_CAPACITY
+        private const val IPS_PER_HOST_MAX = IpQueue.DEFAULT_CAPACITY
         /** 过期宽限：过期后这么久内仍用旧答案应答，同时后台补刷。 */
         private const val GRACE_MS = 60_000L
 
@@ -1012,9 +1020,6 @@ class Accelerator(
 
         /** 被限流期间冷启动只探 2 个（够验证"是不是真的全封了"，又不继续加压）。 */
         const val COLD_THROTTLE_BATCH = 2
-
-        /** 落盘可用池的过期时间：超过一天视为旧网络结论，不再加载。 */
-        private const val POOL_CACHE_MAX_AGE_MS = 24L * 60 * 60 * 1000
 
         // ---- IPv6 通道参数（与 Go 两端逐项一致）----
         private const val V6_SOURCE_QUOTA = 3

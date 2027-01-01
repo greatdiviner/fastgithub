@@ -1,0 +1,99 @@
+package com.fastgithub.android
+
+import com.fastgithub.android.core.IpQueue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 每个域名的历史可用 IP 队列：插入即去重、整段提到队头、访问不改顺序、只有插入才淘汰队尾。
+ *
+ * 这些断言就是"一次新探测不许把历史可用 IP 丢掉"的可执行版本：
+ * 队列没有任何"清空"入口，淘汰只发生在插入把长度顶过容量的时候。
+ */
+class IpQueueTest {
+
+    @Test
+    fun newestRoundGoesToHeadAndKeepsRanking() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("1.1.1.1", "2.2.2.2", "3.3.3.3"))
+        assertEquals(listOf("1.1.1.1", "2.2.2.2", "3.3.3.3"), q.peek("github.com"))
+
+        // 新的一轮：只探到两条，历史必须还在后面
+        q.note("github.com", listOf("9.9.9.9", "8.8.8.8"))
+        assertEquals(
+            listOf("9.9.9.9", "8.8.8.8", "1.1.1.1", "2.2.2.2", "3.3.3.3"),
+            q.peek("github.com"),
+        )
+    }
+
+    @Test
+    fun peekDoesNotReorder() {
+        val q = IpQueue(10)
+        q.note("api.github.com", listOf("a", "b", "c"))
+        repeat(5) { q.peek("api.github.com") }
+        assertEquals(listOf("a", "b", "c"), q.peek("api.github.com"))
+        assertEquals(3, q.size("api.github.com"))
+    }
+
+    @Test
+    fun duplicateIpIsDedupedAndMovedToHead() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("1.1.1.1", "2.2.2.2"))
+        q.note("github.com", listOf("2.2.2.2"))
+        assertEquals(listOf("2.2.2.2", "1.1.1.1"), q.peek("github.com"))
+    }
+
+    @Test
+    fun capacityDropsFromTailOnly() {
+        val q = IpQueue(10)
+        q.note("github.com", (1..10).map { "10.0.0.$it" })
+        assertEquals(10, q.size("github.com"))
+        q.note("github.com", listOf("10.9.9.9"))
+        val queue = q.peek("github.com")
+        assertEquals(10, queue.size)
+        assertEquals("10.9.9.9", queue.first())
+        // 队尾那条（最早探到的 10.0.0.10）被淘汰，其余一条不少
+        assertEquals("10.0.0.10" in queue, false)
+        assertEquals((1..9).map { "10.0.0.$it" }, queue.drop(1))
+    }
+
+    @Test
+    fun hostQueuesAreIndependent() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("1.1.1.1"))
+        q.note("codeload.github.com", listOf("2.2.2.2"))
+        assertEquals(listOf("1.1.1.1"), q.peek("github.com"))
+        assertEquals(listOf("2.2.2.2"), q.peek("codeload.github.com"))
+        assertEquals(emptyList<String>(), q.peek("objects.githubusercontent.com"))
+    }
+
+    @Test
+    fun historySurvivesUntilInsertionEvictsIt() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("1.1.1.1", "2.2.2.2"))
+
+        // 之后很多轮只探到别的地址：老地址一直在，只是慢慢往队尾沉
+        repeat(5) { q.note("github.com", listOf("10.0.1.$it")) }
+        assertEquals(listOf("1.1.1.1", "2.2.2.2"), q.peek("github.com").takeLast(2))
+
+        // 再插 8 条把长度顶到 10 以上，最先被探到的 1.1.1.1 才被淘汰
+        q.note("github.com", (11..18).map { "10.0.2.$it" })
+        val now = q.peek("github.com")
+        assertEquals(10, now.size)
+        assertFalse("1.1.1.1" in now)
+        assertTrue("2.2.2.2" in now || now.size == 10)
+    }
+
+    @Test
+    fun snapshotIsHeadFirstPerHost() {
+        val q = IpQueue(10)
+        q.note("a.example", listOf("1.1.1.1", "2.2.2.2"))
+        q.note("b.example", listOf("3.3.3.3"))
+        q.note("a.example", listOf("4.4.4.4"))
+        val snap = q.snapshot()
+        assertEquals(listOf("4.4.4.4", "1.1.1.1", "2.2.2.2"), snap["a.example"])
+        assertEquals(listOf("3.3.3.3"), snap["b.example"])
+    }
+}

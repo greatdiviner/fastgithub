@@ -60,7 +60,8 @@ class GithubVpnService : VpnService() {
         TrafficMeter.init(this)
         HealthStats.init(this)
         accelerator = Accelerator({ AppState.log(it) }, { msg, level -> AppState.log(msg, level) })
-        // 上次坐实的可用池落盘：重启即秒开、省掉一轮冷启动探测（换网/停止服务会自动清）
+        // 历史可用 IP 队列落盘：重启即秒开、省掉一轮冷启动探测。
+        // 这份队列**任何情况下都不清空**（换网、开关加速、刷新都不清），只靠新探测插入淘汰队尾。
         accelerator.setPoolCachePath(java.io.File(filesDir, "pool-cache.json").absolutePath)
         accelerator.setMetaEtagFile(java.io.File(filesDir, "meta-etag.txt"))
         upstream = UpstreamDns(this)
@@ -231,6 +232,9 @@ class GithubVpnService : VpnService() {
         dns = null
         runCatching { tun?.close() }
         tun = null
+        // 关加速前把历史可用 IP 队列写下去：下次开加速（或进程被杀后重启）还能接着用，
+        // 队列本身不在这里被清空。
+        if (::accelerator.isInitialized) runCatching { accelerator.persistPool() }
         AppState.accelerator = null
         if (AppState.running.value) AppState.log("加速：关 mode=${com.fastgithub.android.core.Profiles.modeKey}")
         AppState.setRunning(false)

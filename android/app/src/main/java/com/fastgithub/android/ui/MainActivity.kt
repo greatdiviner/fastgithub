@@ -197,7 +197,7 @@ class MainActivity : AppCompatActivity() {
             AppState.log("手动刷新：解除锁定、清空缓存并重新探测")
             accel.noteDemand()
             lifecycleScope.launch {
-                runCatching { accel.refreshFromScratch("手动刷新", keepHistory = true) }
+                runCatching { accel.refreshFromScratch("手动刷新") }
                     .onFailure { AppState.log("刷新失败：${it.message}") }
                 AppState.log(
                     "刷新完成，缓存域名数=${accel.cacheSize()}" +
