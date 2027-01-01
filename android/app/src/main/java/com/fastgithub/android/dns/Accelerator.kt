@@ -943,8 +943,8 @@ class Accelerator(
         roundSeq.merge(host, 1) { old, _ -> old + 1 }?.minus(1) ?: 0
 
     private fun store(host: String, ips: List<String>, ttlMs: Long, verified: Boolean) {
+        // 落盘以历史队列为准（见 [remember]），这里只写内存缓存。
         cache[host] = Entry(ips = ips, at = System.currentTimeMillis(), ttlMs = ttlMs, verified = verified)
-        if (verified) savePoolCache()
     }
 
     /**
@@ -954,7 +954,9 @@ class Accelerator(
      * 返回值才是"本轮 + 历史"的合并视图，缓存与应答都用后者。
      */
     private fun remember(host: String, ips: List<String>): List<String> {
-        ipQueue.note(host, ips)
+        // 每轮探测结束：只要队列真的变了就落一次盘。
+        // 探测是"一轮接一轮"的，稳态下队头往往一模一样，那时 note 返回 false、不写文件。
+        if (ipQueue.note(host, ips)) savePoolCache()
         return ipQueue.peek(host)
     }
 

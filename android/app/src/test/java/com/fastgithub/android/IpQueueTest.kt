@@ -60,6 +60,21 @@ class IpQueueTest {
     }
 
     @Test
+    fun noteReportsWhetherAnythingChanged() {
+        val q = IpQueue(10)
+        // 首次插入：变了 → 调用方要落盘
+        assertEquals(true, q.note("github.com", listOf("1.1.1.1", "2.2.2.2")))
+        // 同一批地址、顺序也一样：队列没变 → 不写文件（稳态下每轮都写没必要）
+        assertEquals(false, q.note("github.com", listOf("1.1.1.1", "2.2.2.2")))
+        assertEquals(false, q.note("github.com", listOf("1.1.1.1")))
+        // 顺序变了也算变
+        assertEquals(true, q.note("github.com", listOf("2.2.2.2", "1.1.1.1")))
+        assertEquals(listOf("2.2.2.2", "1.1.1.1"), q.peek("github.com"))
+        // 空结果不改变队列
+        assertEquals(false, q.note("github.com", emptyList()))
+    }
+
+    @Test
     fun hostQueuesAreIndependent() {
         val q = IpQueue(10)
         q.note("github.com", listOf("1.1.1.1"))
