@@ -717,11 +717,16 @@ class Accelerator(
         // 被限流时改成：上一轮已坐实的结论 > 探测结果 > 各解析器原始答案。
         // 理由：被限流不代表网络坏，只代表"别再探了"；而上游解析器在污染网络里给的答案本就是错的，
         // 把它排到已坐实结论前面，正是"WiFi 下打不开 GitHub"的直接原因。
+        // 本轮一条都没坐实：历史可用 IP 队列排在所有解析器答案之前——队列里每条都真探通过，
+        // 而被污染的系统解析器正是"连不上的那个地址"的来源。队列可能来自上一个网络（换网不清队列），
+        // 最坏也只是多给几条可能不通的地址，客户端会按序回退。
+        val historyOnly = !hasVerified && ipQueue.size(host) > 0
         if (!hasVerified) {
+            val history = ipQueue.answerOrder(host)
             chosen = if (throttledNow && prev.isNotEmpty()) {
-                (prev.map { it.ip } + chosen + fromSystem + fromPublic + fromDoh).distinct()
+                AnswerPlan.fallback(prev.map { it.ip }, history + chosen, fromSystem, fromPublic, fromDoh)
             } else {
-                (fromSystem + fromPublic + fromDoh + chosen).distinct()
+                AnswerPlan.fallback(history, chosen, fromSystem, fromPublic, fromDoh)
             }
         }
 
@@ -763,7 +768,11 @@ class Accelerator(
             val best = results.maxOfOrNull { it.rateKbps } ?: 0
             val rateText = if (best > 0) "最快 $best kbps" else "未测速"
             val confirmText = if (canConfirm) "内容确认 $confirmedCount" else "仅验 TLS+证书"
-            val src = if (!hasVerified) "，多源兜底" else ""
+            val src = when {
+                historyOnly -> "，历史兜底（可能来自上一个网络）"
+                !hasVerified -> "，多源兜底"
+                else -> ""
+            }
             val borrowText = if (borrowed > 0) "，借用 $borrowed" else ""
             // 连通率账本：这一轮给出的首选 IP 有没有被坐实（无内容指纹的族=TLS+SAN 通过）
             val first = chosen.first()

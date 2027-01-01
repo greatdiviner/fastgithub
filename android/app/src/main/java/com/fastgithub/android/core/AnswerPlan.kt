@@ -54,6 +54,24 @@ object AnswerPlan {
         return order.drop(c) + order.take(c)
     }
 
+    /**
+     * 本轮一条都没坐实时（探测全灭 / 被限流 / 只有没过校验的候选）的兜底顺序。
+     *
+     * 历史可用 IP 队列排在**所有解析器答案之前**：队列里的每一条都真的探通过，
+     * 而被污染的系统解析器正是"连不上的那个地址"的来源。最坏情况只是多给几条可能不通的地址，
+     * 客户端会按序回退；现状则是把一个大概率同样不通的污染答案排在最前。
+     *
+     * @param history 历史队列（streak 优先，可来自上一个网络）
+     * @param unmatched 本轮探到但没坐实的结果
+     */
+    fun fallback(
+        history: List<String>,
+        unmatched: List<String>,
+        system: List<String>,
+        public: List<String>,
+        doh: List<String>,
+    ): List<String> = (history + unmatched + system + public + doh).distinct()
+
     /** 覆盖了几个不同的 /24。 */
     fun subnets(ips: List<String>): Int = ips.map { subnet24(it) }.toHashSet().size
 

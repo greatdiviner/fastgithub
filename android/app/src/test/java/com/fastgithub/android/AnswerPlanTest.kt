@@ -62,4 +62,29 @@ class AnswerPlanTest {
         assertEquals(ips("a", "b", "c", "d"), AnswerPlan.rotate(order, 0))
         assertEquals(ips("b", "c", "d", "a"), AnswerPlan.rotate(order, 5)) // 5 % 4 = 1
     }
+
+    @Test
+    fun fallbackPutsHistoryBeforeResolverAnswers() {
+        val history = ips("140.82.112.3", "140.82.113.4")   // 历史上真探通过的
+        val unmatched = ips("140.82.114.5")                  // 本轮探到但没坐实
+        val system = ips("20.205.243.166")                   // 被污染的系统解析器答案
+        val out = AnswerPlan.fallback(history, unmatched, system, ips(), ips())
+        assertEquals(
+            ips("140.82.112.3", "140.82.113.4", "140.82.114.5", "20.205.243.166"),
+            out,
+        )
+    }
+
+    @Test
+    fun fallbackWithoutHistoryBehavesLikeBefore() {
+        val out = AnswerPlan.fallback(ips(), ips("140.82.114.5"), ips("20.1.1.1"), ips("20.2.2.2"), ips("20.3.3.3"))
+        assertEquals(ips("140.82.114.5", "20.1.1.1", "20.2.2.2", "20.3.3.3"), out)
+    }
+
+    @Test
+    fun fallbackDedupesAcrossBranches() {
+        // 系统解析器给出的恰好是历史里那条：不能重复发两遍
+        val out = AnswerPlan.fallback(ips("140.82.112.3"), ips(), ips("140.82.112.3"), ips(), ips())
+        assertEquals(ips("140.82.112.3"), out)
+    }
 }
