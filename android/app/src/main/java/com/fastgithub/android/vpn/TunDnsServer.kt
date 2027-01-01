@@ -15,12 +15,13 @@ import java.util.concurrent.Executors
  *  - 回包自行构造 IP/UDP 头并重算校验和
  *
  * 不做 TCP DNS：本工程的应答恒定在几百字节以内（最多 8 条 A 记录 ≈ 128 字节 + 报文头），
- * 远小于 512，客户端不会因 TC 位退到 TCP。若将来要放大到十几条以上，必须补 TCP 承载。
+ * 1.0.35 起每族最多给 10 条（A 记录 12+问+10×16≈220 字节，AAAA 约 320 字节），
+ * 仍在 512 以内，客户端不会因 TC 位退到 TCP。若将来要再放大条数，必须先补 TCP 承载。
  */
 class TunDnsServer(
     private val pfd: ParcelFileDescriptor,
     private val dnsAddr: InetAddress,
-    private val handler: (ByteArray, String) -> ByteArray?,
+    private val handler: (ByteArray) -> ByteArray?,
     private val log: (String) -> Unit,
 ) {
 
@@ -88,14 +89,6 @@ class TunDnsServer(
             if (p[16 + i] != dnsBytes[i]) return null             // 目标必须是我们自己
         }
 
-        // 源 IP 决定「这是哪个客户端在问」：同一客户端短时间重问同一域名 = 上一次大概没连上。
-        val srcIp = buildString(15) {
-            for (i in 12..15) {
-                if (isNotEmpty()) append('.')
-                append(p[i].toInt() and 0xFF)
-            }
-        }
-
         val udpOff = ihl
         val srcPort = Ip4.u16(p, udpOff)
         val dstPort = Ip4.u16(p, udpOff + 2)
@@ -106,7 +99,7 @@ class TunDnsServer(
         val queryLen = udpLen - 8
         val query = p.copyOfRange(udpOff + 8, udpOff + 8 + queryLen)
         val answer = try {
-            handler(query, srcIp)
+            handler(query)
         } catch (e: Exception) {
             log("DNS 处理异常：${e.message}")
             null

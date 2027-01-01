@@ -1,74 +1,30 @@
 package com.fastgithub.android.core
 
 /**
- * 应答切片的纯换算：**这一次到底把队列里的哪几条、按什么顺序发给客户端**。
+ * 应答形状的纯换算：**这一次按什么顺序、把队列里的哪些地址发给客户端**。
  *
- * 两条约束同时成立才有意义：
+ * 1.0.35 起的口径只有两条：
  *
- *  - **条数**：默认 [BASE_ANSWERS] 条。给得再多也不涨连通率——多数客户端只用前 1–2 条
- *    （curl / git 取第一条，浏览器 Happy Eyeballs 用前两条），而给满整个队列反而会让
- *    "客户端手里有一堆地址、试完才回来重问"，把"重复查询 = 失败"这个唯一的反馈信号拖没了。
- *  - **独立 /24 数**：抗"同一机房整段挂掉"的能力取决于覆盖几个不同 /24，不取决于条数。
- *    所以切片先取 [BASE_ANSWERS] 条，若覆盖不足 [MIN_SUBNETS] 个段，才继续往后扩到 [HARD_MAX]。
+ *  - **条数 = 队列里有的全给**（每族最多 [MAX_ANSWERS] 条，与 [IpQueue.DEFAULT_CAPACITY] 一致）。
+ *    不再切片、不再为了"省条数"砍掉后半段：队列里每一条都真探通过，多给一条就是多一条活路。
+ *  - **顺序 = streak 优先 → 队头优先**。条数给满之后顺序反而更重要：curl / git 只认第一条，
+ *    浏览器 Happy Eyeballs 只用前两条，谁排在最前面决定了绝大多数连接的成败。
  *
- * [rotate] 用于"同一客户端短时间内重复查询"：从队列的下一段起头，把上次没给过的地址先给出去。
+ * v4 与 v6 各按各的队列给（同一个域名两队、互不占位），条数与顺序规则完全相同。
+ * 512 字节的 UDP 上限仍然够：10 条 AAAA 也才 12 + 问题段 + 10×28 ≈ 320 字节。
  */
 object AnswerPlan {
 
-    /** 一次应答默认给几条 A 记录。 */
-    const val BASE_ANSWERS = 6
+    /** 每族一次应答最多给几条：与队列容量对齐——队列里有几条就给几条。 */
+    const val MAX_ANSWERS = IpQueue.DEFAULT_CAPACITY
 
-    /** 为了凑够独立 /24 数，最多放宽到几条。 */
-    const val HARD_MAX = 8
-
-    /** 至少要覆盖几个不同 /24。 */
-    const val MIN_SUBNETS = 3
-
-    /** IPv6 的默认条数：客户端拿到 AAAA 会和 A 并行竞速，回多了只是在拖 Happy Eyeballs。 */
-    const val V6_BASE_ANSWERS = 2
-
-    /** IPv6 为了凑够独立 /64 数，最多放宽到几条。 */
-    const val V6_HARD_MAX = 3
-
-    /** IPv6 至少覆盖几个不同 /64。 */
-    const val V6_MIN_SUBNETS = 2
-
-    /** 按族取默认参数：v4 = 6/8/3 段，v6 = 2/3/2 段。 */
-    fun slice(order: List<String>, v6: Boolean): List<String> =
-        if (v6) slice(order, V6_BASE_ANSWERS, V6_HARD_MAX, V6_MIN_SUBNETS) else slice(order)
-
-    /**
-     * 按"先保 /24 覆盖面、再省条数"的规则切片。
-     *
-     * @param order 已按优先级排好的候选（队头/streak 优先）
-     */
-    fun slice(
-        order: List<String>,
-        base: Int = BASE_ANSWERS,
-        hard: Int = HARD_MAX,
-        minSubnets: Int = MIN_SUBNETS,
-    ): List<String> {
-        if (order.size <= base) return order
-        val head = order.take(base)
-        if (subnets(head) >= minSubnets) return head
-        // 前 6 条挤在 1–2 个段里：继续往后取，直到够段或到硬上限
-        for (n in base + 1..minOf(hard, order.size)) {
-            val cand = order.take(n)
-            if (subnets(cand) >= minSubnets) return cand
-        }
-        return order.take(minOf(hard, order.size))
-    }
-
-    /** 从 [cursor] 起头环形展开（越界自动回卷）。 */
-    fun rotate(order: List<String>, cursor: Int): List<String> {
-        if (order.isEmpty()) return order
-        val c = ((cursor % order.size) + order.size) % order.size
-        if (c == 0) return order
-        return order.drop(c) + order.take(c)
-    }
+    /** 队列全给：去重（保持首次出现的位置），最多 [MAX_ANSWERS] 条。 */
+    fun order(ips: List<String>): List<String> =
+        if (ips.size <= MAX_ANSWERS) ips.distinct() else ips.distinct().take(MAX_ANSWERS)
 
     /**
      * 本轮一条都没坐实时（探测全灭 / 被限流 / 只有没过校验的候选）的兜底顺序。
+     * 只用于"队列里一条都没有"的域名——队列非空时直接把整条队列发出去，不再拼接解析器答案。
      *
      * 历史可用 IP 队列排在**所有解析器答案之前**：队列里的每一条都真的探通过，
      * 而被污染的系统解析器正是"连不上的那个地址"的来源。最坏情况只是多给几条可能不通的地址，

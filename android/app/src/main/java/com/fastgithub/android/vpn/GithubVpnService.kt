@@ -13,7 +13,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.content.ContextCompat
 import com.fastgithub.android.R
-import com.fastgithub.android.core.AnswerPlan
+
 import com.fastgithub.android.core.AppState
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.dns.Accelerator
@@ -248,7 +248,7 @@ class GithubVpnService : VpnService() {
     /**
      * 在 dns-worker 线程执行。返回 null 表示"丢弃"（客户端自己会重试）。
      */
-    private fun handleDnsQuery(query: ByteArray, clientIp: String): ByteArray? {
+    private fun handleDnsQuery(query: ByteArray): ByteArray? {
         val q = try {
             DnsCodec.parseQuery(query, 0, query.size)
         } catch (e: Exception) {
@@ -280,24 +280,23 @@ class GithubVpnService : VpnService() {
         accelerator.noteDemand()
 
         // Happy Eyeballs（RFC 8305）的服务端一侧：客户端拿到 A 与 AAAA 会自己并行竞速，
-        // 我们只保证每条 AAAA 都是实测坐实过的（最多 2 条）；拿不到就回 NODATA，客户端自然退回 IPv4。
+        // 我们保证每条 AAAA 都是实测坐实过的，并且**队列里有几条就给几条**（1.0.35）。
         if (isAAAA) {
-            // 条数由 AnswerPlan 的 v6 口径决定（默认 2 条、覆盖不足 2 个 /64 时放宽到 3），
-            // 这里只兜一个硬上限，和 v4 分支对称。
             val v6 = runBlocking {
-                accelerator.resolveAAAAWithin(host, accelerator.budgetFor(DNS_BUDGET_MS), clientIp)
+                accelerator.resolveAAAAWithin(host, accelerator.budgetFor(DNS_BUDGET_MS))
             }
-            val bytes6 = v6.take(AnswerPlan.V6_HARD_MAX).mapNotNull { DnsCodec.ipToBytes(it, DnsCodec.TYPE_AAAA) }
+            val bytes6 = v6.mapNotNull { DnsCodec.ipToBytes(it, DnsCodec.TYPE_AAAA) }
             return DnsCodec.buildResponse(q, bytes6, ttl = TTL_SEC)
         }
 
-        val ips = runBlocking { accelerator.resolveWithin(host, accelerator.budgetFor(DNS_BUDGET_MS), clientIp) }
+        val ips = runBlocking { accelerator.resolveWithin(host, accelerator.budgetFor(DNS_BUDGET_MS)) }
         if (ips.isEmpty()) {
             AppState.log("$host 暂无可用 IP，回退上游")
             return upstream.forward(query) ?: DnsCodec.buildEmpty(q, rcode = SERVFAIL)
         }
 
-        val bytes = ips.take(MAX_ANSWERS).mapNotNull { DnsCodec.ipToBytes(it) }
+        // 条数已在 AnswerPlan（整条队列，最多 10 条）里定好，这里不再二次裁剪
+        val bytes = ips.mapNotNull { DnsCodec.ipToBytes(it) }
         if (bytes.isEmpty()) return upstream.forward(query) ?: DnsCodec.buildEmpty(q, rcode = SERVFAIL)
         return DnsCodec.buildResponse(q, bytes, ttl = TTL_SEC)
     }
@@ -364,12 +363,9 @@ class GithubVpnService : VpnService() {
         private const val MTU = 1500
         private const val TTL_SEC = 60
         /**
-         * 一次应答给几条 A 记录：6 条，全部按 /24 分组轮转错开（1.0.19）。
-         * 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
+         * 条数不在这里定：由 AnswerPlan.order 给出——队列里有几条就给几条（每族最多 10 条），
+         * 顺序是 streak 优先 → 队头优先。这里只留 DNS 预算。
          */
-        /** 条数由 AnswerPlan.slice 决定（默认 6、凑 /24 最多 8），这里只是最终护栏。 */
-        private const val MAX_ANSWERS = AnswerPlan.HARD_MAX
-        /** AAAA 只回 2 条：HE 先用排头那条，第二条留一次重试。 */
         private const val DNS_BUDGET_MS = 900L
 
         fun start(ctx: Context) {
