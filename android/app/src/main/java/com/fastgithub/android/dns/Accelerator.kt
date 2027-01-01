@@ -221,7 +221,7 @@ class Accelerator(
     @Volatile
     var publicResolver6: (suspend (String) -> List<String>)? = null
 
-    // ---- IPv6 通道（Happy Eyeballs 的服务端一侧，1.0.20，对齐 Linux / macOS / Windows）----
+    // ---- IPv6 通道（Happy Eyeballs 的服务端一侧，1.0.20 起）----
     // RFC 8305 的竞速在客户端：我们只需同时给出"探测坐实过"的 AAAA。
     // ① 只回实测坐实的 v6（半段 v6 路由的网络里乱填 AAAA 反而更慢）；
     // ② 按需探测，不进预热循环（没有 AAAA 查询就零流量）；一次最多 6 候选、每源配额 3；

@@ -17,7 +17,7 @@ import java.util.Locale
  */
 object TrafficMeter {
 
-    /** 探测流量归属的网络。桌面端没有蜂窝概念，判不出来的一律算 [WIFI]。 */
+    /** 探测流量归属的网络。判不出来的一律算 [WIFI]（宁可少算移动数据，也不虚报）。 */
     enum class Kind { MOBILE, WIFI }
 
     private const val PREF = "fastgithub_traffic"

@@ -7,7 +7,7 @@ package com.fastgithub.android.core
  *   代价是排序精度略降、IP 结论更新略慢。
  * - [STANDARD]：不限量的 WiFi / 有线。保持原有强度。
  *
- * 三端（Android / Windows / Linux）同一张参数表，改任何一项都要三端同步。
+ * 所有参数只在这一处集中，改任何一项都不用满仓库找。
  */
 enum class Profile(val label: String) {
     LEAN("省流量"),
@@ -64,7 +64,7 @@ object Profiles {
     val warmHosts: List<String>
         get() = if (isLean) listOf("github.com", "api.github.com", "raw.githubusercontent.com") else Domains.warmHosts
 
-    // ---- 轮换复验（Android 1.0.19 / Linux 1.0.12 / macOS 1.0.13）----
+    // ---- 轮换复验（1.0.19 起）----
     // 旧做法：每轮到点就把整池候选全量重探一遍、再给最快的几个各下一遍 32KB 测速。
     // 已经坐实的结论在几分钟内是稳定的：每轮只需复验首选 + 轮换几条最老的 + 少量探索。
 
@@ -85,7 +85,7 @@ object Profiles {
 
     /**
      * 冷启动第一批探几个：整池 24 个全探一遍是纯浪费——DNS 一次只回 6 条，
-     * 探到 6 条坐实就够用了，剩下的等后续几轮的探索慢慢补。标准 8 / 省流量 4。
+     * 探到 6 条坐实就够用了，剩下的等后续几轮的探索慢慢补。标准 6 / 省流量 4。
      */
     val coldStartBatch: Int get() = if (isLean) 4 else 6
 
