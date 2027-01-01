@@ -111,4 +111,70 @@ class IpQueueTest {
         assertEquals(listOf("4.4.4.4", "1.1.1.1", "2.2.2.2"), snap["a.example"])
         assertEquals(listOf("3.3.3.3"), snap["b.example"])
     }
+
+    // ---- 连续坐实轮数（1.0.31）----
+
+    @Test
+    fun streakGrowsOnHitAndDecaysOnMiss() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("1.1.1.1", "2.2.2.2"))
+        assertEquals(1, q.streakOf("github.com", "1.1.1.1"))
+        q.note("github.com", listOf("1.1.1.1", "2.2.2.2"))
+        assertEquals(2, q.streakOf("github.com", "1.1.1.1"))
+        // 这一轮只探到 2.2.2.2：1.1.1.1 缺席 → 衰减
+        q.note("github.com", listOf("2.2.2.2"))
+        assertEquals(1, q.streakOf("github.com", "1.1.1.1"))
+        assertEquals(3, q.streakOf("github.com", "2.2.2.2"))
+        // 衰减到 0 就从表里消失，不占内存
+        q.note("github.com", listOf("2.2.2.2"))
+        assertEquals(0, q.streakOf("github.com", "1.1.1.1"))
+    }
+
+    @Test
+    fun streakIsCapped() {
+        val q = IpQueue(10)
+        repeat(10) { q.note("github.com", listOf("1.1.1.1")) }
+        assertEquals(IpQueue.MAX_STREAK, q.streakOf("github.com", "1.1.1.1"))
+    }
+
+    @Test
+    fun emptyRoundDoesNotTouchStreak() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("1.1.1.1"))
+        // 整轮全灭（没有任何可用地址）不代表这条地址坏了：不衰减
+        q.note("github.com", emptyList())
+        assertEquals(1, q.streakOf("github.com", "1.1.1.1"))
+    }
+
+    @Test
+    fun answerOrderPrefersSteadyAddressButQueueStaysPut() {
+        val q = IpQueue(10)
+        // 2.2.2.2 先进池并连续坐实 3 轮，1.1.1.1 是刚探到的最新首选
+        repeat(3) { q.note("github.com", listOf("2.2.2.2")) }
+        q.note("github.com", listOf("1.1.1.1"))
+        // 队列本身仍是"最后探到的在前"
+        assertEquals(listOf("1.1.1.1", "2.2.2.2"), q.peek("github.com"))
+        // 应答视图把"一直活着"的 2.2.2.2 提前
+        assertEquals(listOf("2.2.2.2", "1.1.1.1"), q.answerOrder("github.com"))
+        // 读取不改写队列
+        assertEquals(listOf("1.1.1.1", "2.2.2.2"), q.peek("github.com"))
+    }
+
+    @Test
+    fun streakTiesKeepHeadFirstOrder() {
+        val q = IpQueue(10)
+        q.note("github.com", listOf("1.1.1.1", "2.2.2.2", "3.3.3.3"))
+        // 三条 streak 都是 1：保持队头优先原顺序
+        assertEquals(listOf("1.1.1.1", "2.2.2.2", "3.3.3.3"), q.answerOrder("github.com"))
+    }
+
+    @Test
+    fun evictedAddressLosesItsStreak() {
+        val q = IpQueue(2)
+        q.note("github.com", listOf("1.1.1.1"))
+        q.note("github.com", listOf("1.1.1.1"))
+        q.note("github.com", listOf("2.2.2.2", "3.3.3.3"))
+        // 容量 2：1.1.1.1 被淘汰，streak 也要跟着清掉
+        assertEquals(0, q.streakOf("github.com", "1.1.1.1"))
+    }
 }

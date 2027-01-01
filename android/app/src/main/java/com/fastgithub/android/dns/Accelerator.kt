@@ -1,5 +1,7 @@
 package com.fastgithub.android.dns
 
+import com.fastgithub.android.core.AnswerBatch
+import com.fastgithub.android.core.AnswerPlan
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.core.Family
 import com.fastgithub.android.core.HealthStats
@@ -72,6 +74,16 @@ class Accelerator(
 
     /** 全量刷新串行化：换网、手动刷新、预热循环可能同时触发，并发跑两轮就是两倍流量。 */
     private val refreshLock = Mutex()
+
+    /**
+     * 每「客户端 + 域名」的应答批次状态（1.0.31）。
+     *
+     * 只接管 DNS 意味着我们看不到 TCP 握手成不成功——唯一的失败信号是「同一个客户端在很短时间内
+     * 又来问同一个域名」（用户刷新网页、客户端重试）。第一次重复仍给同一批（防多进程/多标签页的误报），
+     * 第二次重复起把指针挪到队列的下一段，给上次没给过的地址。
+     * 换对了客户端就不再问，指针停住；换错了它继续问、指针继续往后走——信号是闭环自纠正的。
+     */
+    private val batches = AnswerBatch()
 
     /**
      * 负缓存：这个域名刚刚探测过、确实一个能用的都没有。10 秒内不再重探。
@@ -349,25 +361,26 @@ class Accelerator(
 
     data class Entry(val ips: List<String>, val at: Long, val ttlMs: Long, val verified: Boolean = false)
 
-    suspend fun resolve(host: String): List<String> {
+    suspend fun resolve(host: String, clientIp: String = ""): List<String> {
         val family = Domains.familyOf(host) ?: return emptyList()
         val now = System.currentTimeMillis()
         // 锁定期间：钉住的答案原样给出，无视 TTL，也不再探测。
         // 这是"网络没变就不许换 IP"的执行点——TTL 到期只该影响"要不要重测"，而锁定期间的回答是"不重测"。
+        // 注意：钉住的是「这一池候选」，不是「池里这几条的顺序」——同客户端短时间重问仍可换下一段。
         if (locked) {
             val pinned = cache[host]
-            if (pinned != null && pinned.ips.isNotEmpty()) return pinned.ips
+            if (pinned != null && pinned.ips.isNotEmpty()) return answerFor(host, clientIp, pinned.ips)
         }
         val hit = cache[host]
         if (hit != null) {
             val age = now - hit.at
-            if (age < hit.ttlMs) return hit.ips
+            if (age < hit.ttlMs) return answerFor(host, clientIp, hit.ips)
             // stale-while-revalidate：刚过期但还在宽限内，先把旧答案给出去（客户端立刻能连），
             // 同时把域名记进待补刷集合，由后台只补刷这几个域名。
             // 这样"过期那一刻"不用走满 900ms 预算，也不会为了一个域名重探一整套预热域名。
             if (age < hit.ttlMs + GRACE_MS) {
                 staleHosts.add(host)
-                return hit.ips
+                return answerFor(host, clientIp, hit.ips)
             }
         }
         // 刚判过死刑的域名：直接给空（上层会原样转发上游 DNS），不再重探。
@@ -377,24 +390,47 @@ class Accelerator(
         return lock.withLock {
             val again = cache[host]
             val againNow = System.currentTimeMillis()
-            if (again != null && againNow - again.at < again.ttlMs) return@withLock again.ips
+            if (again != null && againNow - again.at < again.ttlMs) return@withLock answerFor(host, clientIp, again.ips)
             if (again != null && againNow - again.at < again.ttlMs + GRACE_MS) {
                 staleHosts.add(host)
-                return@withLock again.ips
+                return@withLock answerFor(host, clientIp, again.ips)
             }
             if (isNegative(host, againNow)) return@withLock emptyList()
-            compute(host, family)
+            answerFor(host, clientIp, compute(host, family))
         }
+    }
+
+    /**
+     * 把「队列 / 缓存里的候选」变成「这一次真正发出去的应答」（1.0.31）。
+     *
+     * 三道加工，全是零流量的重排：
+     *  1. 顺序：队列视图 [IpQueue.answerOrder]——连续坐实轮数高的提前（只认第一条的客户端靠这个）；
+     *  2. 条数：默认 6 条，覆盖不足 3 个 /24 才放宽到 8（[AnswerPlan.slice]）；
+     *  3. 批次：同一客户端 10 秒内重复来问 → 第 2 次起换下一段（把上次没给过的地址先给出去）。
+     */
+    private fun answerFor(host: String, clientIp: String, raw: List<String>): List<String> {
+        if (raw.isEmpty()) return raw
+        val ordered = ipQueue.answerOrder(host)
+        // 队列视图可能比 raw 少（例如兜底来的系统解析结果还没进队列）：补在后面，不丢地址。
+        val full = if (ordered.isEmpty()) raw else (ordered + raw.filterNot { it in ordered }).distinct()
+        val d = batches.decide(clientIp, host, full, System.currentTimeMillis())
+        if (d.rotated && host == Domains.MAIN_HOST) {
+            say("$host 客户端 ${clientIp} 在 ${AnswerBatch.REPEAT_WINDOW_MS / 1000}s 内重问第 ${d.repeats} 次 → 换一段候选（从第 ${d.cursor + 1} 条起，共 ${d.ips.size} 条）", LogLevel.DIM)
+        } else if (d.wrapped) {
+            say("$host 整池候选都被同一客户端试过（${d.repeats} 次重问），回到首选；换网或手动刷新才会重新探测", LogLevel.DIM)
+        }
+        return d.ips
     }
 
     /**
      * 在预算内尝试解析；超时则退回已有缓存（哪怕过期），再退空。
      * DNS 工作线程调用，预算必须显著小于客户端重试间隔（一般 5 秒）。
      */
-    suspend fun resolveWithin(host: String, budgetMs: Long): List<String> {
-        val direct = withTimeoutOrNull(budgetMs) { resolve(host) }
+    suspend fun resolveWithin(host: String, budgetMs: Long, clientIp: String = ""): List<String> {
+        val direct = withTimeoutOrNull(budgetMs) { resolve(host, clientIp) }
         if (!direct.isNullOrEmpty()) return direct
-        return cache[host]?.ips ?: emptyList()
+        val stale = cache[host]?.ips ?: return emptyList()
+        return answerFor(host, clientIp, stale)
     }
 
     /**
@@ -736,7 +772,10 @@ class Accelerator(
             HealthStats.recordRound(true, preferredOk)
             // 主域名的最终选路结果用绿色：这是用户唯一真正关心的一行结论。
             val kept = ipQueue.size(host)
-            val result = "$host → ${chosen.take(3).joinToString("/")}  [${results.size} 可用，本轮测 ${probeIPs.size}，队列 $kept，$confirmText，$rateText$src$borrowText] mode=${Profiles.modeKey}"
+            // 这次真正会发出去的那一段（条数 / 段数）——「10 条全挤在 2 个段里」这种假分散一眼能看出来
+            val answer = AnswerPlan.slice(chosen)
+            val spread = "覆盖 ${AnswerPlan.subnets(answer)} 段/${answer.size} 条"
+            val result = "$host → ${chosen.take(3).joinToString("/")}  [${results.size} 可用，本轮测 ${probeIPs.size}，队列 $kept，$spread，$confirmText，$rateText$src$borrowText] mode=${Profiles.modeKey}"
             if (host == Domains.MAIN_HOST) say(result, LogLevel.GREEN) else say(result)
             log("  $host 来源：DoH ${fromDoh.size} / 系统 ${fromSystem.size} / 公共 ${fromPublic.size} / 池 ${pool.snapshot(family).size}")
             // 主域名可用了 → 锁定：网络不变就不再重探、不再换 IP。
@@ -919,6 +958,8 @@ class Accelerator(
             v6FuseUntil = 0L
             v6Fails = 0
         }
+        // 客户端重问计数属于「这一轮」的观测状态，换网后毫无意义，一并清掉（历史队列不动）
+        batches.clear()
         // 历史可用 IP 队列不动：换网只让"这一轮的结论"作废，不抹掉历史。
         log("$reason，清空本轮 IP 缓存与假边缘拉黑表（历史可用 IP 保留）")
     }
@@ -956,7 +997,11 @@ class Accelerator(
     private fun remember(host: String, ips: List<String>): List<String> {
         // 每轮探测结束：只要队列真的变了就落一次盘。
         // 探测是"一轮接一轮"的，稳态下队头往往一模一样，那时 note 返回 false、不写文件。
-        if (ipQueue.note(host, ips)) savePoolCache()
+        if (ipQueue.note(host, ips)) {
+            savePoolCache()
+            // 队列变了 → 这个域名的「换段指针」回队头：新结论优先，别继续给旧地址的下一段
+            batches.resetHost(host)
+        }
         return ipQueue.peek(host)
     }
 
@@ -1011,6 +1056,7 @@ class Accelerator(
         private const val IPS_PER_HOST_MAX = IpQueue.DEFAULT_CAPACITY
         /** 过期宽限：过期后这么久内仍用旧答案应答，同时后台补刷。 */
         private const val GRACE_MS = 60_000L
+
 
         private const val RETRY_TTL_MS = 10_000L
 

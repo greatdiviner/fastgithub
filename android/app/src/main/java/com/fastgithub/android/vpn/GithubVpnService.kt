@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.core.content.ContextCompat
 import com.fastgithub.android.R
+import com.fastgithub.android.core.AnswerPlan
 import com.fastgithub.android.core.AppState
 import com.fastgithub.android.core.Domains
 import com.fastgithub.android.dns.Accelerator
@@ -247,7 +248,7 @@ class GithubVpnService : VpnService() {
     /**
      * 在 dns-worker 线程执行。返回 null 表示"丢弃"（客户端自己会重试）。
      */
-    private fun handleDnsQuery(query: ByteArray): ByteArray? {
+    private fun handleDnsQuery(query: ByteArray, clientIp: String): ByteArray? {
         val q = try {
             DnsCodec.parseQuery(query, 0, query.size)
         } catch (e: Exception) {
@@ -286,7 +287,7 @@ class GithubVpnService : VpnService() {
             return DnsCodec.buildResponse(q, bytes6, ttl = TTL_SEC)
         }
 
-        val ips = runBlocking { accelerator.resolveWithin(host, accelerator.budgetFor(DNS_BUDGET_MS)) }
+        val ips = runBlocking { accelerator.resolveWithin(host, accelerator.budgetFor(DNS_BUDGET_MS), clientIp) }
         if (ips.isEmpty()) {
             AppState.log("$host 暂无可用 IP，回退上游")
             return upstream.forward(query) ?: DnsCodec.buildEmpty(q, rcode = SERVFAIL)
@@ -362,7 +363,8 @@ class GithubVpnService : VpnService() {
          * 一次应答给几条 A 记录：6 条，全部按 /24 分组轮转错开（1.0.19）。
          * 客户端（浏览器）对同族多条地址可以自行重试，多给 2 条备胎是零流量的成功率。
          */
-        private const val MAX_ANSWERS = 6
+        /** 条数由 AnswerPlan.slice 决定（默认 6、凑 /24 最多 8），这里只是最终护栏。 */
+        private const val MAX_ANSWERS = AnswerPlan.HARD_MAX
         /** AAAA 只回 2 条：HE 先用排头那条，第二条留一次重试。 */
         private const val V6_MAX_ANSWERS = 2
         private const val DNS_BUDGET_MS = 900L
