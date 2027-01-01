@@ -53,7 +53,13 @@ class MainActivity : AppCompatActivity() {
      */
     private val idleBackTicker = object : Runnable {
         override fun run() {
-            if (logFollow.autoRestick()) requestScrollToBottom()
+            if (logFollow.autoRestick()) {
+                requestScrollToBottom()
+            } else if (logFollow.following && !logFollow.hasRecentInput()) {
+                // 跟随状态下"没贴底"永远是不该发生的：不管是谁把位置动了（焦点、重建、夹值），
+                // 每秒判定一次、就地贴回去。手指还在屏幕上（有近期输入）时绝不抢。
+                snapToBottomIfNeeded()
+            }
             b.scrollLog.postDelayed(this, 1000L)
         }
     }
@@ -142,6 +148,9 @@ class MainActivity : AppCompatActivity() {
         // 回到前台时视图可能刚被重建：setText 会把 scrollY 夹回 0，这里直接按"贴底"重定位。
         // 真正落点由 tvLog 的布局回调给出（那一帧新高度才测量完）。
         requestScrollToBottom()
+        // 回前台之后还可能有一串"系统动作"要晚几帧才发生（焦点恢复、可选中文本把插入点
+        // 拉回第 0 个字符、视口重新测量）。隔几拍再贴一次，用户在顶部看到的第一帧就是底部。
+        repinBottomSoon()
     }
 
     // ---------------------------------------------------------------- 交互
@@ -322,6 +331,15 @@ class MainActivity : AppCompatActivity() {
                 return@setOnScrollChangeListener
             }
             val sv = v as ScrollView
+            // 没有真实输入却发生了滚动 → 这不是用户在滚，是控件自己动的：
+            // 可选中文本（textIsSelectable）回前台后会把插入点拉回第 0 个字符、
+            // 焦点恢复、视口重建把 scrollY 夹回 0，任何一个都能把日志拽到最上面。
+            // 早先这里无条件当成"用户滑走了"，于是跟随状态被关掉、人永远停在顶部——
+            // 这正是「每次切回前台都在最顶部」的直接原因。现在一律忽略并重新贴底。
+            if (!logFollow.hasRecentInput()) {
+                if (logFollow.following) requestScrollToBottom()
+                return@setOnScrollChangeListener
+            }
             logFollow.onUserScrolled(hasNewerBelow = sv.canScrollVertically(1))
         }
 
@@ -335,6 +353,13 @@ class MainActivity : AppCompatActivity() {
                 // 没有待定位目标、但内容变高了（比如别的路径改了文本）：仍然贴底
                 requestScrollToBottom()
             }
+        }
+
+        // 视口高度本身也会变（回前台第一次布局、被系统重建、键盘/insets 变化）：
+        // 高度还是 0 或旧值的时候算出的 maxY 是错的，那一帧必须重算一次。
+        b.scrollLog.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
+            if (bottom == oldBottom) return@addOnLayoutChangeListener
+            if (pendingScroll != null) applyPendingScroll() else if (logFollow.following) requestScrollToBottom()
         }
     }
 
@@ -478,6 +503,44 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * 回前台后的多拍贴底：0 / 50 / 150 / 400ms 各检查一次。
+     *
+     * 这些都只改 `scrollY`、且只在"跟随状态 + 没有近期输入 + 不在底部"时动手，
+     * 用户一旦碰屏幕就立刻让位（[LogFollow.hasRecentInput]）。
+     */
+    private fun repinBottomSoon() {
+        val sv = b.scrollLog
+        for (delay in longArrayOf(0L, 50L, 150L, 400L)) {
+            sv.postDelayed({
+                if (isFinishing || isDestroyed) return@postDelayed
+                if (!logFollow.following || logFollow.hasRecentInput()) return@postDelayed
+                snapToBottomIfNeeded()
+            }, delay)
+        }
+    }
+
+    /** 跟随状态下把位置贴回底部（已经贴底就什么也不做）。 */
+    private fun snapToBottomIfNeeded() {
+        val sv = b.scrollLog
+        if (sv.isPressed) return
+        val maxY = maxScrollY()
+        if (maxY <= 0) return
+        if (sv.scrollY >= maxY - 2) return
+        programmaticScroll = true
+        sv.scrollTo(sv.scrollX, maxY)
+        // 落位后放掉标记：否则下一次真实手势会被当成程序滚动而忽略。
+        sv.post { programmaticScroll = false }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // 拿到窗口焦点时焦点系统会挑一个可聚焦控件（本例里的 tvLog 就是），
+        // 顺带可能把父容器滚到插入点所在处。跟随状态下这里再贴一次。
+        if (!hasFocus || !logFollow.following || logFollow.hasRecentInput()) return
+        snapToBottomIfNeeded()
     }
 
     private fun syncSwitch(on: Boolean) {

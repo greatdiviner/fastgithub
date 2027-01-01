@@ -84,6 +84,24 @@ class LogFollowTest {
     }
 
     @Test
+    fun resetClearsRecentInput() {
+        val f = LogFollow()
+        f.onUserInput(nowMs = 1_000)
+        assertTrue("刚按过屏幕算有输入", f.hasRecentInput(1_200))
+        f.reset(nowMs = 1_300)
+        // 回前台时手指没碰过任何东西：这时候的滚动一律是系统自己动的
+        assertFalse("reset 之后不应再有「近期输入」", f.hasRecentInput(1_400))
+    }
+
+    @Test
+    fun recentInputWindowExpires() {
+        val f = LogFollow()
+        f.onUserInput(nowMs = 1_000)
+        assertTrue("输入窗口内：算用户", f.hasRecentInput(2_000))
+        assertFalse("超过窗口：抬手后的惯性早该结束，不再算用户", f.hasRecentInput(3_000))
+    }
+
+    @Test
     fun followingPanelNeverTriggersRestick() {
         val f = LogFollow()
         assertFalse("本来就在底部，没有可回的地方", f.shouldAutoRestick(999_999))

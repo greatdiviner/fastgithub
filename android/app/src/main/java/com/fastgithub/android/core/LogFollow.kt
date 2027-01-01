@@ -26,6 +26,15 @@ class LogFollow(
     /** 最近一次"用户动了"的时刻；静止计时从这里开始算。 */
     private var lastInteractionMs: Long = SystemClock.uptimeMillis()
 
+    /**
+     * 最近一次**真实输入**（手指按住 / 拖动 / 滑行）的时刻，与 [lastInteractionMs] 分开记。
+     *
+     * 用途：判断某次 `onScrollChange` 到底是不是用户在滚。没有真输入却发生滚动，
+     * 只可能是系统或控件自己动的（可选中文本把插入点拉回第 0 个字符、焦点恢复、
+     * 视口重建把 scrollY 夹回 0……），那一次绝不能拿来当"用户滑走了"的证据。
+     */
+    private var lastTouchMs: Long = Long.MIN_VALUE
+
     /** 由用户滚动触发：hasNewerBelow = 下方是否还有没看到的内容。 */
     fun onUserScrolled(hasNewerBelow: Boolean, nowMs: Long = SystemClock.uptimeMillis()) {
         following = !hasNewerBelow
@@ -33,11 +42,23 @@ class LogFollow(
     }
 
     /**
+     * 最近 [windowMs] 内有没有真实输入（手指 / 拖动 / 滑行惯性）。
+     *
+     * 没有 → 这次滚动不该改写跟随状态，调用方应当把它当成"系统乱动"并重新贴底。
+     * 窗口取得比一次抛掷长一点（[INPUT_WINDOW_MS]）：抬手后的惯性滚动同样属于用户。
+     */
+    fun hasRecentInput(
+        nowMs: Long = SystemClock.uptimeMillis(),
+        windowMs: Long = INPUT_WINDOW_MS,
+    ): Boolean = lastTouchMs != Long.MIN_VALUE && nowMs - lastTouchMs <= windowMs
+
+    /**
      * 手指按住/滑动、鼠标滚轮、按键都算"人还在看"：只重置静止计时，不改跟随状态。
      * 没有这一路输入，手指摁在滚动条上不动也会被当成"没人看"。
      */
     fun onUserInput(nowMs: Long = SystemClock.uptimeMillis()) {
         lastInteractionMs = nowMs
+        lastTouchMs = nowMs
     }
 
     /**
@@ -65,13 +86,22 @@ class LogFollow(
         // no-op
     }
 
-    /** 清空日志、重进界面等场景：回到默认的跟随状态。 */
+    /**
+     * 清空日志、重进界面等场景：回到默认的跟随状态。
+     *
+     * 同时把"真实输入"的记账清掉：刚回到前台时手指没碰过任何东西，
+     * 这时候冒出来的滚动一律是系统自己动的。
+     */
     fun reset(nowMs: Long = SystemClock.uptimeMillis()) {
         following = true
         lastInteractionMs = nowMs
+        lastTouchMs = Long.MIN_VALUE
     }
 
     companion object {
         const val IDLE_BACK_TO_BOTTOM_MS = 10_000L
+
+        /** "这次滚动算不算用户干的"的输入窗口：比一次抬手后的惯性滑行略长。 */
+        const val INPUT_WINDOW_MS = 1_500L
     }
 }
