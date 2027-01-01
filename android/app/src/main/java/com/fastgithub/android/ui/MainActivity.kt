@@ -25,6 +25,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.fastgithub.android.R
 import com.fastgithub.android.core.AppState
 import com.fastgithub.android.core.LogFollow
+import com.fastgithub.android.core.LogViewport
 import com.fastgithub.android.core.LogLevel
 import com.fastgithub.android.core.HealthStats
 import com.fastgithub.android.core.Profiles
@@ -52,7 +53,7 @@ class MainActivity : AppCompatActivity() {
      */
     private val idleBackTicker = object : Runnable {
         override fun run() {
-            if (logFollow.autoRestick()) scrollLogToBottom()
+            if (logFollow.autoRestick()) requestScrollToBottom()
             b.scrollLog.postDelayed(this, 1000L)
         }
     }
@@ -62,6 +63,26 @@ class MainActivity : AppCompatActivity() {
 
     /** 上次渲染出的日志文本；内容没变就不重绘，避免回前台时无谓地重建 TextView。 */
     private var lastLogText: String? = null
+
+    /** 上次渲染出的日志行快照，用于算"头部被挤掉了几行"。 */
+    private var lastLogLines: List<AppState.Line> = emptyList()
+
+    /**
+     * 本次重绘后要落到哪个滚动位置。
+     *
+     * 为什么要显式记一个目标，而不是"setText 完就滚"：`setText` 会让 ScrollView 把 scrollY
+     * 夹回 0（内容高度在测量前一刻是未知的），这一夹就是用户看到的"日志自己跳到最上面"。
+     * 所以重绘前先把目标定下来，等这一帧真正测量完、在布局回调里落到最终位置。
+     */
+    private sealed interface ScrollTarget {
+        /** 贴底跟随最新一行。 */
+        data object Bottom : ScrollTarget
+
+        /** 钉在"第 line 行 + 行内 offset 像素"：暂停跟随时用它保住阅读位置。 */
+        data class Anchor(val line: Int, val offsetInLine: Int) : ScrollTarget
+    }
+
+    private var pendingScroll: ScrollTarget? = null
 
     private val vpnPermission = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -118,9 +139,9 @@ class MainActivity : AppCompatActivity() {
         // 流量要"实时"：每秒重算一次文本，用户开着加速器就能看着数字往上爬
         renderTraffic()
         b.tvTraffic.postDelayed(trafficTicker, 1000L)
-        // 再强制一次到底。onStart 的复位早于日志流重发（setText），而 setText
-        // 会让 ScrollView 的滚动位置回到顶部，所以必须在这一帧之后再补一次。
-        scrollLogToBottom()
+        // 回到前台时视图可能刚被重建：setText 会把 scrollY 夹回 0，这里直接按"贴底"重定位。
+        // 真正落点由 tvLog 的布局回调给出（那一帧新高度才测量完）。
+        requestScrollToBottom()
     }
 
     // ---------------------------------------------------------------- 交互
@@ -176,7 +197,7 @@ class MainActivity : AppCompatActivity() {
             AppState.log("手动刷新：解除锁定、清空缓存并重新探测")
             accel.noteDemand()
             lifecycleScope.launch {
-                runCatching { accel.refreshFromScratch("手动刷新") }
+                runCatching { accel.refreshFromScratch("手动刷新", keepHistory = true) }
                     .onFailure { AppState.log("刷新失败：${it.message}") }
                 AppState.log(
                     "刷新完成，缓存域名数=${accel.cacheSize()}" +
@@ -295,6 +316,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         b.scrollLog.setOnScrollChangeListener { v, _, _, _, _ ->
+            // 程序自己滚的（贴底 / 恢复锚点）不参与判定：否则一次自动滚动会把自己判成"用户滑走了"。
             if (programmaticScroll) {
                 logFollow.onProgrammaticScroll()
                 return@setOnScrollChangeListener
@@ -303,11 +325,16 @@ class MainActivity : AppCompatActivity() {
             logFollow.onUserScrolled(hasNewerBelow = sv.canScrollVertically(1))
         }
 
-        // 内容高度真正变化的那一刻才是"可以正确滚到底"的时机。
-        // 只靠 setText 之后 post 一次 fullScroll 是不稳的：那时新文本还没测量，
-        // fullScroll 会按旧高度计算，结果停在倒数第二屏。
+        // 内容高度真正变化的那一刻才是"可以正确定位"的时机：此刻新文本已经测量完、
+        // 但这一帧还没绘制，在这里改 scrollY 用户看不到任何跳动。
         b.tvLog.addOnLayoutChangeListener { _, _, _, _, bottom, _, _, _, oldBottom ->
-            if (bottom != oldBottom && logFollow.following) scrollLogToBottom()
+            if (bottom == oldBottom) return@addOnLayoutChangeListener
+            if (pendingScroll != null) {
+                applyPendingScroll()
+            } else if (logFollow.following) {
+                // 没有待定位目标、但内容变高了（比如别的路径改了文本）：仍然贴底
+                requestScrollToBottom()
+            }
         }
     }
 
@@ -316,9 +343,32 @@ class MainActivity : AppCompatActivity() {
         // 回前台时 repeatOnLifecycle 会重新收集 StateFlow，立刻重发同一份快照；
         // 内容没变就不要再 setText —— 那次重绘正是"滚动条跳回顶部"的来源之一。
         if (text == lastLogText) return
+
+        val sv = b.scrollLog
+        val tv = b.tvLog
+        // 行高是固定的（等宽 11sp，单行不折行），所以"第几行 + 行内偏移"是个稳定锚点；
+        // 像素值不稳：正文一变高、或者环形缓冲裁掉头部，同一个像素指向的内容就换了。
+        val lineHeight = tv.lineHeight.coerceAtLeast(1)
+        // 滚动位置换成"第几行 + 行内偏移"（换算细节见 LogViewport，那边有纯单测守着）。
+        val (anchorLine, anchorOffset) = LogViewport.anchorOf(sv.scrollY, lineHeight, contentOriginY())
+        val shift = LogViewport.headShift(lastLogLines.map { it.text }, lines.map { it.text })
+
         lastLogText = text
-        b.tvLog.text = colored(lines)
-        if (logFollow.following) scrollLogToBottom()
+        lastLogLines = lines
+        val target = if (logFollow.following) {
+            ScrollTarget.Bottom
+        } else {
+            // 暂停跟随：正文只在末尾追加，所以按"行号 + 头部平移量"就能把同一行钉在原处。
+            // shift 为 null 表示已渲染内容跟新列表对不上（清空 / 换了一份日志），没有锚点可依，
+            // 退而求其次停在顶部，至少不会把人甩到别的行上。
+            ScrollTarget.Anchor(shift?.let { (anchorLine + it).coerceAtLeast(0) } ?: 0, anchorOffset)
+        }
+        pendingScroll = target
+        tv.text = colored(lines)
+        // setText 已经把 scrollY 夹到 0 了，先尽力摆一次（高度还是旧的，可能不足）；
+        // 真正的落点在上面那个布局回调里——新高度测量完、绘制之前。
+        applyPendingScroll()
+        if (target is ScrollTarget.Bottom) verifyAtBottom()
     }
 
     /**
@@ -348,32 +398,84 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * 滚到最新一行。必须 post：setText 之后控件还没重新测量，
-     * 此时 fullScroll 用的是旧内容高度，会停在倒数第二屏（或干脆停在顶部）。
+     * 贴底跟随。**不用 `fullScroll(FOCUS_DOWN)`**：那个 API 会顺手把焦点移到内容里的可聚焦控件上，
+     * 而 `tvLog` 是可选中文本（`textIsSelectable` 让它可聚焦），焦点一动 TextView 就把插入点
+     * 拉回第 0 个字符——表现就是"日志自己滚到最上面"。这里只改 scrollY，完全不碰焦点。
      */
-    private fun scrollLogToBottom() {
-        val sv = b.scrollLog
-        sv.post { forceScrollToBottom(attempt = 0) }
+    private fun requestScrollToBottom() {
+        pendingScroll = ScrollTarget.Bottom
+        applyPendingScroll()
+        verifyAtBottom()
     }
 
     /**
-     * 反复补滚直到真的到底。
-     *
-     * 为什么要重试：回前台时 View 会重新走测量/布局，这一帧里文本高度可能还是旧值，
-     * 第一次 fullScroll 会算错而不生效；等下一帧内容高度更新后补一次即可。
-     * 每帧检查 canScrollVertically(1)，最多补 4 帧，异常情况下也不会自己转圈。
+     * 补一次"真到底了吗"。内容可能还在继续长高（这一帧只测量出部分高度），
+     * 所以最多补 3 帧；确认到底之后才把"程序滚动"的标记放掉，避免把用户手势误判成程序滚动。
      */
-    private fun forceScrollToBottom(attempt: Int) {
-        if (isFinishing || isDestroyed) return
+    private fun verifyAtBottom(attempt: Int = 0) {
         val sv = b.scrollLog
-        programmaticScroll = true
-        sv.fullScroll(View.FOCUS_DOWN)
         sv.post {
             if (isFinishing || isDestroyed) return@post
+            if (pendingScroll !== ScrollTarget.Bottom) return@post
             if (sv.canScrollVertically(1) && attempt < 3) {
-                forceScrollToBottom(attempt + 1)
+                applyPendingScroll()
+                verifyAtBottom(attempt + 1)
             } else {
+                pendingScroll = null
                 programmaticScroll = false
+            }
+        }
+    }
+
+    /**
+     * 内容坐标系的原点（第 0 行顶边）落在滚动坐标系的哪个位置。
+     *
+     * `scrollY` 是"视口顶边相对内容的位移"，而内容本身从 `paddingTop` 才开始，
+     * 所以换算行号、换算落点都必须把这段 padding 扣掉/加上，否则会差出十几像素、永远停不到底。
+     */
+    private fun contentOriginY(): Int = b.scrollLog.paddingTop
+
+    /**
+     * 能滚到的最底位置。ScrollView 自己夹值时用的就是 `child.height + paddingTop + paddingBottom - 视口高度`，
+     * 这里跟它对齐：算少了会停在底部上方一点（表现为"没贴底"）。
+     */
+    private fun maxScrollY(): Int {
+        val sv = b.scrollLog
+        return LogViewport.maxScrollY(b.tvLog.height, sv.paddingTop, sv.paddingBottom, sv.height)
+    }
+
+    /**
+     * 把 [pendingScroll] 落到当前高度上。
+     *
+     * 只改 `scrollY`，所以不会像 `fullScroll` 那样顺带改焦点。贴底目标会一直留着，
+     * 直到确认"真的到底"（内容长高的那一帧由布局回调再落一次）；锚点目标落一次就清。
+     */
+    private fun applyPendingScroll() {
+        val target = pendingScroll ?: return
+        if (isFinishing || isDestroyed) return
+        val sv = b.scrollLog
+        val tv = b.tvLog
+        val lineHeight = tv.lineHeight.coerceAtLeast(1)
+        val maxY = maxScrollY()
+        val y = when (target) {
+            ScrollTarget.Bottom -> maxY
+            is ScrollTarget.Anchor ->
+                LogViewport.scrollYOf(target.line, target.offsetInLine, lineHeight, contentOriginY(), maxY)
+        }
+        programmaticScroll = true
+        sv.scrollTo(sv.scrollX, y)
+        if (target is ScrollTarget.Anchor) {
+            // 锚点目标：TextView 自己是可选中文本，setText 之后它可能把插入点拉回第 0 个字符，
+            // 那个"顺带把父容器滚到顶"的动作是 post 出来的。下一帧再看一眼——
+            // 位置被谁动了就再落一次（用户正在拖动时不抢），然后才清目标。
+            sv.post {
+                if (isFinishing || isDestroyed) return@post
+                if (pendingScroll !== target) return@post
+                if (!sv.isPressed && sv.scrollY != y) sv.scrollTo(sv.scrollX, y)
+                if (pendingScroll === target) {
+                    pendingScroll = null
+                    programmaticScroll = false
+                }
             }
         }
     }
